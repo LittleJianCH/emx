@@ -1,5 +1,7 @@
 import { history } from '../backends/history.ts'
 import { agentModels } from '../backends/models.ts'
+import { backendCapabilities } from '../backends/capabilities.ts'
+import { limitChildMode } from './modes.ts'
 import { ProjectEnvironments } from '../remote/environment.ts'
 // server.ts --- one socket, one editor client, and a persistent session table.
 
@@ -38,6 +40,12 @@ interface SavedSession {
   info: Info
   settings: Settings
   resume?: string
+}
+
+interface SaveVersion {
+  version: number
+  saved: number
+  snapshot?: { version: number, transcript?: string, record: string }
 }
 
 export interface ServerOptions {
@@ -119,6 +127,8 @@ export class DaemonServer {
   #rootTools = new Map<string, string>()
   #calls = new Map<Connection, Map<unknown, AbortController>>()
   #creations = new Map<string, CreationRecord>()
+  #creationVersion = 0
+  #creationSnapshot?: { version: number, data: string }
   #opens = new Map<string, Promise<{ id: string }>>()
   #closing = new WeakMap<Session, Promise<void>>()
   #connections = new Set<Connection>()
@@ -126,6 +136,8 @@ export class DaemonServer {
   #idleTimer: NodeJS.Timeout | undefined
   #saveTimer: NodeJS.Timeout | undefined
   #sessionsTimer: NodeJS.Timeout | undefined
+  #saveVersions = new WeakMap<Session, SaveVersion>()
+  #savedIndex: string | undefined
   #saveChain: Promise<void> = Promise.resolve()
   #savePending: Promise<void> | undefined
   #shutdown: Promise<void> | undefined
@@ -163,6 +175,7 @@ export class DaemonServer {
       } })
     this.accounting = new Accounting(this.usage)
     this.collab = new Collaboration({ sessions: this.sessions, varDir: this.varDir, usage: this.usage,
+      persist: () => this.persist(),
       runUsage: (id) => this.accounting.totals.get(id),
       captureRun: this.outbox ? (row) => this.outbox!.add('runs/record', { row }) : undefined,
       config: () => this.configuration.value,
@@ -193,6 +206,11 @@ export class DaemonServer {
       connection.onNotification = (method, params) => {
         if (method === 'editor/tools' && connection === this.client) this.#tools(params)
         if (method === 'collab/retry' && connection === this.client) this.collab.schedule()
+        if (method === 'mcp/waitDelivered') {
+          const id = this.#mcp.get(connection)
+          const session = id && this.sessions.get(id)
+          if (session) this.collab.confirmWait(session, params.token)
+        }
         if (method === 'notifications/cancelled') this.#calls.get(connection)?.get(params.requestId)?.abort(new Error('Cancelled'))
       }
       connection.onClose = () => {
@@ -291,7 +309,11 @@ export class DaemonServer {
       }))
       this.#refreshRootTools(saved.root)
       return env
-    } : undefined, agentConfig: (agent) => this.configuration.value.agents[agent], hibernateAfter: () => this.configuration.value.sessions.hibernateAfter, editorTools: () => this.collab.tools(this.editor.tools, saved.root, session), onEvent: (session, event) => this.collab.event(session, event), onUsage: (session, event) => this.accounting.accept(session, event), onChange: (summaryChanged) => this.#changed(summaryChanged), review: (s, ask, signal) => this.guardian.review(s, ask, signal), onClose: (s) => this.guardian.closeSession(s.id) })
+    } : undefined, agentConfig: (agent) => this.configuration.value.agents[agent], hibernateAfter: () => this.configuration.value.sessions.hibernateAfter, editorTools: () => this.collab.tools(this.editor.tools, saved.root, session), onEvent: (session, event) => this.collab.event(session, event), onUsage: (session, event) => this.accounting.accept(session, event), onChange: (summaryChanged) => {
+      const state = this.#saveVersion(session)
+      state.version++
+      this.#changed(summaryChanged)
+    }, review: (s, ask, signal) => this.guardian.review(s, ask, signal), onClose: (s) => this.guardian.closeSession(s.id) })
     return session
   }
 
@@ -332,9 +354,9 @@ export class DaemonServer {
         if (record.state === 'opening') {
           record.state = 'failed'
           record.error = 'Daemon stopped during session creation'
-          record.updated = Date.now()
+          record.updated = Date.now(); this.#creationVersion++
         }
-        this.#creations.set(key, record)
+        this.#creations.set(key, record); this.#creationVersion++
       } catch (error) { this.#log(`Ignoring invalid creation: ${error}`) }
     }
     for (const entry of table.sessions) {
@@ -368,7 +390,7 @@ export class DaemonServer {
       if (record.state === 'open' && !this.sessions.has(record.id)) {
         record.state = 'failed'
         record.error = 'Session was not restored'
-        record.updated = Date.now()
+        record.updated = Date.now(); this.#creationVersion++
       }
     }
     await this.persist()
@@ -378,24 +400,54 @@ export class DaemonServer {
     return join(stateDir(this.varDir), 'sessions', `${id}.json`)
   }
 
-  #snapshot(): Map<string, string> {
+  #saveVersion(session: Session): SaveVersion {
+    let state = this.#saveVersions.get(session)
+    if (!state) {
+      state = { version: 0, saved: -1 }
+      this.#saveVersions.set(session, state)
+    }
+    return state
+  }
+
+  #snapshot(): { files: Map<string, string>, commit: () => void } {
     const files = new Map<string, string>()
-    const records: SavedSession[] = []
+    const records: string[] = []
+    const versions: { state: SaveVersion, version: number }[] = []
     for (const session of this.sessions.values()) {
       if (session.info.parent) continue
-      records.push({ id: session.id, creationId: session.creationId, agent: session.agent, root: session.root,
-        info: session.info, settings: session.settings, resume: session.resumeId() })
-      files.set(this.#transcriptFile(session.id), JSON.stringify(session.transcript()) + '\n')
+      const state = this.#saveVersion(session)
+      if (state.snapshot?.version !== state.version) {
+        state.snapshot = { version: state.version,
+          record: JSON.stringify({ id: session.id, creationId: session.creationId, agent: session.agent, root: session.root,
+            info: session.info, settings: session.settings, resume: session.resumeId() }),
+          transcript: JSON.stringify(session.transcript()) + '\n' }
+      }
+      records.push(state.snapshot.record)
+      if (state.saved !== state.version) {
+        files.set(this.#transcriptFile(session.id), state.snapshot.transcript!)
+        versions.push({ state, version: state.version })
+      }
     }
     // Only terminal records expire; active keys must never be reused.
     for (const [key, record] of this.#creations) {
       if (['closed', 'failed'].includes(record.state) && !this.#opens.has(key)
-        && record.updated < Date.now() - 30 * 86400_000) this.#creations.delete(key)
+        && record.updated < Date.now() - 30 * 86400_000) { this.#creations.delete(key); this.#creationVersion++ }
     }
-    // Publish creation records and their sessions atomically, after transcripts.
-    files.set(join(stateDir(this.varDir), 'sessions.json'),
-      JSON.stringify({ sessions: records, creations: [...this.#creations] }) + '\n')
-    return files
+    // Reuse serialized session records; transcript-only changes need no index write.
+    if (this.#creationSnapshot?.version !== this.#creationVersion) {
+      this.#creationSnapshot = { version: this.#creationVersion, data: JSON.stringify([...this.#creations]) }
+    }
+    const index = '{"sessions":[' + records.join(',') + '],"creations":' + this.#creationSnapshot.data + '}\n'
+    if (index !== this.#savedIndex) files.set(join(stateDir(this.varDir), 'sessions.json'), index)
+    return { files, commit: () => {
+      // Confirm only a fully published batch. A newer change stays dirty.
+      for (const { state, version } of versions) {
+        state.saved = version
+        // Keep only metadata after success, not a second copy of every transcript.
+        if (state.snapshot?.version === version) state.snapshot.transcript = undefined
+      }
+      this.#savedIndex = index
+    } }
   }
 
   persist(): Promise<void> {
@@ -405,13 +457,19 @@ export class DaemonServer {
     const task = this.#saveChain.catch(() => {}).then(async () => {
       this.#savePending = undefined
       // Snapshot when the write starts, including changes while it was queued.
-      const files = this.#snapshot()
+      const { files, commit } = this.#snapshot()
+      if (!files.size) return
       await mkdir(join(stateDir(this.varDir), 'sessions'), { recursive: true, mode: 0o700 })
       for (const [file, data] of files) {
         const temp = `${file}.${process.pid}.tmp`
         await writeFile(temp, data, { mode: 0o600 })
         await rename(temp, file)
       }
+      commit()
+    }).catch((error) => {
+      // Keep the dirty versions and retry even if the stream has gone quiet.
+      this.#changed(false)
+      throw error
     })
     this.#savePending = task
     this.#saveChain = task
@@ -419,12 +477,15 @@ export class DaemonServer {
   }
 
   #persistSync(): void {
+    const { files, commit } = this.#snapshot()
+    if (!files.size) return
     mkdirSync(join(stateDir(this.varDir), 'sessions'), { recursive: true, mode: 0o700 })
-    for (const [file, data] of this.#snapshot()) {
+    for (const [file, data] of files) {
       const temp = `${file}.${process.pid}.tmp`
       writeFileSync(temp, data, { mode: 0o600 })
       renameSync(temp, file)
     }
+    commit()
   }
 
   #session(params: Record<string, unknown>): Session {
@@ -482,7 +543,7 @@ export class DaemonServer {
     }
   }
 
-  async #models(session: Session, scope: unknown = 'profile') {
+  async #models(session: Session, scope: unknown = 'profile', target?: string) {
     if (scope !== 'profile' && scope !== 'all') invalid('Expected scope profile or all')
     if (this.environments) await this.environments.get(session.root)
     const profile = sessionProfile(session), config = this.configuration.value
@@ -496,7 +557,7 @@ export class DaemonServer {
         ...status, selectable: status.available && !status.disabled }
     })
     if (scope === 'all') {
-      const results = await Promise.allSettled(Object.entries(config.agents).map(async ([agent, agentConfig]) => {
+      const results = await Promise.allSettled(Object.entries(config.agents).filter(([agent]) => target === undefined || agent === target).map(async ([agent, agentConfig]) => {
         const status = this.collab.modelStatus('orchestrator', session.root, { agent })
         if (!status.available) return []
         const env = this.collab.projectEnvironment(session.root)
@@ -530,14 +591,14 @@ export class DaemonServer {
     const profile = explicit ?? (params.unrestricted && !params.preserveProfile ? 'orchestrator' : sessionProfile(session))
     if (this.environments) await this.environments.get(session.root)
     const kind = agentBackend(this.configuration.value, session.agent)
-    const currentMode = session.settings.mode ?? (kind === 'claude' ? 'ask' : kind === 'codex' ? 'edits' : 'plan')
+    const currentMode = session.settings.mode ?? backendCapabilities(kind).selectionFallback
     const requested = settings(params)
     let selected: Settings
     if (!params.unrestricted || explicit !== undefined) {
       const candidate = this.collab.profileCandidate(profile, session.root, agent, model, requested, true)
       selected = { ...requested, model, effort: candidate.effort ?? null, mode: candidate.mode ?? currentMode }
     } else {
-      const catalog = await this.#models(session, 'all')
+      const catalog = await this.#models(session, 'all', agent)
       if (!catalog.models.some((m) => m.agent === agent && m.model === model && m.selectable)) {
         invalid('Model is unavailable')
       }
@@ -548,9 +609,7 @@ export class DaemonServer {
       }
     }
     if (session.info.parent) {
-      const modes = ['plan', 'ask', 'edits', 'auto', 'full']
-      const cap = Math.max(0, modes.indexOf(session.settings.mode ?? 'plan'))
-      selected.mode = modes[Math.min(cap, Math.max(0, modes.indexOf(selected.mode ?? 'plan')))]
+      selected.mode = limitChildMode(session.settings.mode, selected.mode)
     }
     await session.select(agent, selected, profile, this.configuration.value.collab.handoffLimit,
       () => !(session.info.parent ? this.collab.hasDependencies(session) : this.collab.hasStarts(session))
@@ -797,6 +856,8 @@ export class DaemonServer {
         if (!source && profile && !Object.hasOwn(this.configuration.value.profiles, profile)) invalid(`Unknown profile: ${profile}`)
         const handle = optionalString(params.handle, 'handle')
         const parent = source ? undefined : optionalString(params.parent, 'parent')
+        // The editor can also pass a native parent ID with no daemon session.
+        const parentSession = parent ? this.sessions.get(parent) : undefined
         if (resume && !parent) {
           const live = [...this.sessions.values()].find((s) => !s.info.parent && s.agent === agent
             && s.root === root && s.status !== 'exited' && s.resumeId() === resume)
@@ -816,11 +877,15 @@ export class DaemonServer {
             agent = candidate.agent
             selected = { model: candidate.model, effort: candidate.effort, mode: candidate.mode, ...selected }
           }
+          if (parentSession) {
+            this.collab.assertOpen(parentSession)
+            selected.mode = limitChildMode(parentSession.settings.mode, selected.mode)
+          }
           if (this.#creations.get(creationId)?.state === 'closed') throw new Error('Session creation was cancelled')
           session = this.#make({ id, creationId, agent: agent!, root, resume, settings: selected,
             info: { ...(profile ? { profile } : {}), ...forkInfo,
               handle: this.collab.unique(handle ?? (source ? String(source.info.handle ?? source.agent) + '-fork' : agent!)),
-              ...(parent ? { parent, parentSession: this.sessions.get(parent)?.resumeId() ?? parent } : {}),
+              ...(parent ? { parent, parentSession: parentSession?.resumeId() ?? parent } : {}),
               ...(skills ? { skills } : {}) } })
           this.sessions.set(id, session)
           await session.start()
@@ -838,12 +903,12 @@ export class DaemonServer {
         let record = this.#creations.get(key)
         if (!record) {
           record = { id: `session-${randomUUID()}`, state: 'closed', updated: Date.now() }
-          this.#creations.set(key, record)
+          this.#creations.set(key, record); this.#creationVersion++
         }
         const session = this.sessions.get(record.id)
         if (session) return this.#closeSession(session).then(() => ({}))
         record.state = 'closed'
-        record.updated = Date.now()
+        record.updated = Date.now(); this.#creationVersion++
         return this.persist().then(() => ({}))
       }
       case 'session/attach': {
@@ -959,7 +1024,7 @@ export class DaemonServer {
   #openCreation(key: string, id: string, initialize: () => Promise<void>,
     cleanup?: () => Promise<void>): Promise<{ id: string }> {
     const record: CreationRecord = { id, state: 'opening', updated: Date.now() }
-    this.#creations.set(key, record)
+    this.#creations.set(key, record); this.#creationVersion++
     const checkClosed = () => {
       if (record.state === 'closed') throw new RpcError(ErrorCode.NoSession,
         `Session creation ${key} is closed`)
@@ -972,7 +1037,7 @@ export class DaemonServer {
         await initialize()
         checkClosed()
         record.state = 'open'
-        record.updated = Date.now()
+        record.updated = Date.now(); this.#creationVersion++
         await this.persist()
         checkClosed()
         return { id }
@@ -980,7 +1045,7 @@ export class DaemonServer {
         if (record.state !== 'closed') {
           record.state = 'failed'
           record.error = String(error)
-          record.updated = Date.now()
+          record.updated = Date.now(); this.#creationVersion++
         }
         try { await cleanup?.() } catch (failure) { this.#log(`Cannot clean up creation: ${failure}`) }
         await this.persist()
@@ -1004,7 +1069,7 @@ export class DaemonServer {
     for (const record of this.#creations.values()) {
       if (record.id === session.id) {
         record.state = 'closed'
-        record.updated = Date.now()
+        record.updated = Date.now(); this.#creationVersion++
       }
     }
     const starts = this.collab.beginClose(session, completed)

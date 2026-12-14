@@ -9,7 +9,8 @@ const value = (flag) => argv[argv.indexOf(flag) + 1]
 const id = argv.includes('--fork-session') ? 'fixture-child-' + process.pid
   : argv.includes('--resume') ? value('--resume') : 'fixture-native'
 const model = argv.includes('--model') ? value('--model') : 'fixture-model'
-const emit = (m) => process.stdout.write(JSON.stringify(m) + '\n')
+// Both ends use readline, which treats Unicode separators as record boundaries.
+const emit = (m) => process.stdout.write(JSON.stringify(m).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029') + '\n')
 const log = (m) => appendFileSync(process.env.EMX_CLAUDE_LOG, JSON.stringify({ pid: process.pid, ...m }) + '\n')
 const dir = join(process.env.EMX_CLAUDE_PROJECTS_DIR, process.cwd().replace(/[^\p{L}\p{N}]/gu, '-'))
 mkdirSync(dir, { recursive: true })
@@ -107,7 +108,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     stream(typeof text === 'string' ? text : JSON.stringify(text))
     finish(text === 'error')
   } else if (m.type === 'control_response' && active) {
-    emit({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'ask-tool', is_error: m.response.response.behavior === 'deny', content: 'permission result' }] } })
+    const denied = m.response.response.behavior === 'deny'
+    log({ type: 'tool-decision', executed: !denied, reason: denied ? m.response.response.message : undefined })
+    emit({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'ask-tool', is_error: denied,
+      content: denied ? m.response.response.message : 'permission result' }] } })
     stream(JSON.stringify(m.response.response))
     active = undefined
     finish()

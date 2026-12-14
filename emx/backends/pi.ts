@@ -319,19 +319,27 @@ export class PiBackend implements Backend {
       const readOnly = ['read', 'grep', 'find', 'ls'].includes(tool)
         || this.#tools.readOnly.some((name) => tool === `mcp__emacs__${name}`)
       let choice: string | undefined
+      let revise: string | undefined
       if (readOnly) choice = 'allow'
       else if (mode === 'plan') choice = 'deny-plan'
       else if (mode === 'full' || this.#always.has(tool)) choice = 'allow'
       else if (mode === 'auto' && this.host.agentConfig?.()?.autoAllowTools?.includes(tool)) choice = 'allow'
       else if (['edits', 'auto', 'guardian'].includes(mode) && ['write', 'edit'].includes(tool)
         && await contained(this.host.root, input.path)) choice = 'allow'
-      else choice = (await this.host.ask({ type: 'approval', tool: id,
-        view: toolView(this.host.root, tool, input), choices: ['allow', 'always', 'deny'],
-        reviewInput: { tool, input } })).choice
+      else {
+        const answer = await this.host.ask({ type: 'approval', tool: id,
+          view: toolView(this.host.root, tool, input), choices: ['allow', 'always', 'deny'],
+          reviewInput: { tool, input } })
+        choice = answer.choice
+        revise = answer.revise
+      }
       if (stale()) return undefined
       // A live switch to plan also constrains a previously pending approval.
       if (!readOnly && (this.host.settings.mode ?? this.#confirmed.mode) === 'plan') choice = 'deny-plan'
       if (choice === 'always') this.#always.add(tool)
+      // RPC select returns an arbitrary string. Older extensions treat this
+      // unrecognized denial value as a normal block, never as an allowance.
+      if (choice === 'deny' && revise?.trim()) return 'deny-revise:' + revise
       return choice
     })
   }

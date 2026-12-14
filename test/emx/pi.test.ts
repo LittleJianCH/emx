@@ -9,7 +9,7 @@ import { test } from 'node:test'
 import type { TestContext } from 'node:test'
 import { DaemonServer } from '../../emx/daemon/server.ts'
 import { SocketClient } from './client.ts'
-import type { ChoiceId, OpenParams } from '../../emx/daemon/protocol.ts'
+import type { Answer, ChoiceId, OpenParams } from '../../emx/daemon/protocol.ts'
 import { allowedModel, toolView } from '../../emx/backends/pi.ts'
 import { merge, validate } from '../../emx/config.ts'
 
@@ -300,6 +300,51 @@ test('steer and abort stay live; idle waits for agent_settled, queued messages r
   const queued = log.findIndex((r) => r.direction === 'in' && r.type === 'prompt' && r.message === 'queued')
   const settled = log.findLastIndex((r, i) => i < queued && r.direction === 'out' && r.type === 'agent_settled')
   assert.ok(settled >= 0 && settled < queued)
+})
+
+test('Pi carries revise through RPC select into the shipped extension and blocks execution', async (t) => {
+  const { session, call, dir } = await setup(t, { settings: { mode: 'ask' } })
+  const reason = 'Use a temporary directory.\n请保留用户文件 "a".\u2028Retry safely.'
+  for (const [answer, value, expectedReason] of [
+    [{ choice: 'deny', revise: reason }, 'deny-revise:' + reason, reason],
+    [{ choice: 'deny' }, 'deny', 'The user declined this tool call.'],
+    [{ choice: 'deny', revise: '' }, 'deny', 'The user declined this tool call.'],
+    [{ choice: 'deny', revise: ' \n ' }, 'deny', 'The user declined this tool call.'],
+    [{ revise: reason }, undefined, 'The user declined this tool call.'],
+    [{ choice: 'allow', revise: reason }, 'allow', undefined],
+  ] as [Answer, string | undefined, string | undefined][]) {
+    session.ask = async () => answer
+    const { reply } = await call('bash', { command: 'echo fixture' })
+    assert.equal(reply.value, value)
+    if (value === undefined) assert.equal(reply.cancelled, true)
+    const log = (await readFile(join(dir, 'rpc.jsonl'), 'utf8')).trim().split('\n').map((l) => JSON.parse(l))
+    const decision = log.filter((r) => r.direction === 'tool-decision').at(-1)
+    assert.equal(decision.executed, expectedReason === undefined)
+    assert.deepEqual(decision.decision, expectedReason === undefined ? undefined : { block: true, reason: expectedReason })
+    const result = log.filter((r) => r.direction === 'out' && r.type === 'tool_execution_end').at(-1)
+    assert.equal(result.isError, expectedReason !== undefined)
+    assert.equal(result.result.content[0].text, expectedReason ?? value)
+  }
+})
+
+test('Pi live plan mode overrides a pending revise denial', async (t) => {
+  const { session, client, id, call } = await setup(t, { settings: { mode: 'ask' } })
+  session.ask = async () => {
+    await client.request('session/configure', { id, mode: 'plan' })
+    return { choice: 'deny', revise: 'Try a safer write.' }
+  }
+  assert.equal((await call('write', { path: 'a' })).reply.value, 'deny-plan')
+})
+
+test('an already running legacy Pi extension still blocks a revise response', async (t) => {
+  const { session, call, dir } = await setup(t, { settings: { mode: 'ask' } })
+  session.ask = async () => ({ choice: 'deny', revise: 'Use a temporary directory.' })
+  const { reply } = await call('bash', {}, undefined, { legacyExtension: true })
+  assert.equal(reply.value, 'deny-revise:Use a temporary directory.')
+  const log = (await readFile(join(dir, 'rpc.jsonl'), 'utf8')).trim().split('\n').map((l) => JSON.parse(l))
+  const decision = log.filter((r) => r.direction === 'tool-decision').at(-1)
+  assert.equal(decision.executed, false)
+  assert.deepEqual(decision.decision, { block: true, reason: 'The user declined this tool call.' })
 })
 
 test('pending approvals cancel on abort and a live switch to plan takes precedence', async (t) => {

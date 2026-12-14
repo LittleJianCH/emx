@@ -3,6 +3,56 @@ import './fixtures/environment.ts'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { Session } from '../../emx/daemon/session.ts'
+import { limitChildMode } from '../../emx/daemon/modes.ts'
+
+test('child mode preserves Guardian in either automatic pairing and caps later settings', async () => {
+  assert.equal(limitChildMode('auto', 'guardian'), 'guardian')
+  assert.equal(limitChildMode('guardian', 'auto'), 'guardian')
+  assert.equal(limitChildMode('ask', 'guardian'), 'ask')
+  assert.equal(limitChildMode('edits', 'full'), 'edits')
+  assert.equal(limitChildMode('full', 'unknown'), 'plan')
+  assert.equal(limitChildMode('unknown', 'full'), 'plan')
+  const s = new Session({ id: 'child', agent: 'echo', root: '', info: { parent: 'parent' }, settings: { mode: 'guardian' } })
+  await s.configure({ mode: 'plan' })
+  assert.equal(s.settings.mode, 'plan')
+  await s.configure({ mode: 'full' })
+  assert.equal(s.settings.mode, 'guardian')
+  await s.stop()
+})
+
+test('only supported adapters can return one Guardian correction per turn', async () => {
+  for (const agent of ['claude', 'pi', 'codex', 'agy', 'dsh']) {
+    const s = new Session({ id: agent, agent, root: '', settings: { mode: agent === 'pi' ? 'auto' : 'guardian' },
+      review: async () => ({ decision: 'revise', reason: 'Narrow the change' }) })
+    const ask = () => s.ask({ type: 'approval', choices: ['allow', 'deny'] })
+    const supported = agent === 'claude' || agent === 'pi'
+    try {
+      s.setStatus('running')
+      if (supported) assert.deepEqual(await ask(), { choice: 'deny', revise: 'Narrow the change' })
+      const human = ask()
+      await new Promise((resolve) => setImmediate(resolve))
+      const { ask: pending } = [...s.asks.values()][0]
+      assert.ok(pending.type === 'approval' && pending.description?.includes('Narrow the change'))
+      s.answer(pending.id, { choice: 'deny' })
+      assert.deepEqual(await human, { choice: 'deny' })
+      s.setStatus('idle')
+      s.setStatus('running')
+      if (supported) assert.deepEqual(await ask(), { choice: 'deny', revise: 'Narrow the change' })
+    } finally { await s.stop() }
+  }
+})
+
+test('reviewer startup errors trigger human approval without denying or approving the tool', async () => {
+  const s = new Session({ id: 'guardian-error', agent: 'pi', root: '', settings: { mode: 'guardian' },
+    review: async () => { throw new Error('worker unavailable') } })
+  const answer = s.ask({ type: 'approval', choices: ['allow', 'deny'] })
+  await new Promise((resolve) => setImmediate(resolve))
+  const { ask } = [...s.asks.values()][0]
+  assert.ok(ask.type === 'approval' && ask.description?.includes('worker unavailable'))
+  s.answer(ask.id, { choice: 'allow' })
+  assert.deepEqual(await answer, { choice: 'allow' })
+  await s.stop()
+})
 
 test('setStatus ignores repeated states without advancing events or notifying listeners', () => {
   let changes = 0
@@ -22,7 +72,9 @@ test('setStatus ignores repeated states without advancing events or notifying li
 
 test('idle sessions hibernate and resume while children and pending asks keep their process', async () => {
   const { setTimeout: delay } = await import('node:timers/promises')
-  const session = new Session({ id: 'hibernate', agent: 'echo', root: '', hibernateAfter: () => 0.03 })
+  let released = 0
+  const session = new Session({ id: 'hibernate', agent: 'echo', root: '', hibernateAfter: () => 0.03,
+    onClose: () => { released++ } })
   const child = new Session({ id: 'child', agent: 'echo', root: '', info: { parent: 'hibernate' }, hibernateAfter: () => 0.03 })
   const asking = new Session({ id: 'asking', agent: 'echo', root: '', hibernateAfter: () => 0.03 })
   try {
@@ -30,6 +82,7 @@ test('idle sessions hibernate and resume while children and pending asks keep th
     const ask = asking.ask({ type: 'approval', choices: ['allow', 'deny'] })
     await delay(80)
     assert.equal(session.backend.alive(), false)
+    assert.equal(released, 1)
     assert.equal(session.status, 'idle')
     assert.equal(child.backend.alive(), true)
     assert.equal(asking.backend.alive(), true)

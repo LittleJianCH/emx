@@ -1,7 +1,10 @@
 import { sessionSkills } from '../backends/backend.ts'
+import { backendCapabilities } from '../backends/capabilities.ts'
+import { limitChildMode } from './modes.ts'
 import { delegationProfiles, delegationTools, profileTools, sessionProfile } from './profiles.ts'
 // collab.ts --- daemon-owned tools, children, mailbox and task context.
 import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { accessSync, appendFileSync, closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from 'node:fs'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
@@ -12,19 +15,17 @@ import { agentBackend, candidateDisabledBy, profileCandidates } from '../config.
 import type { Block, CollabProfiles, EditorTools, SessionEvent, Settings, Usage, RunGroup, RunReport } from './protocol.ts'
 import type { Session } from './session.ts'
 
-export const toolNames = ['sessions', 'session_read', 'session_ask', 'session_start', 'session_stop', 'session_rate']
-const forkBackends = ['claude', 'codex', 'dsh', 'pi']
+export const toolNames = ['sessions', 'session_read', 'session_ask', 'session_start', 'session_stop', 'session_rate', 'session_wait']
 
 /** Native context shared by collaboration children and editor-owned forks. */
 export function sessionForkInfo(source: Session) {
-  if (!forkBackends.includes(source.agentConfig()?.backend ?? source.agent)) throw new Error(`${source.agent} sessions can't fork; use handoff`)
+  if (!backendCapabilities(source.agentConfig()?.backend ?? source.agent).fork) throw new Error(`${source.agent} sessions can't fork; use handoff`)
   const forkFrom = source.resumeId()
   if (!forkFrom) throw new Error('Source session has no conversation to fork yet')
   return { forkFrom, profile: sessionProfile(source), skills: sessionSkills(source) }
 }
 
 const costRanks: Record<string, number> = { minimal: 0, low: 1, medium: 2, high: 3, premium: 4, unknown: 5 }
-const modes = ['plan', 'ask', 'edits', 'auto', 'guardian', 'full']
 const icons: Record<string, string> = { command: '$', edit: '✎', read: '≡', search: '⌕', web: '◎', mcp: '⚙', task: '◆', plan: '☰', question: '?', other: '•' }
 export const format = (text: string, ...args: unknown[]): string => {
   let i = 0
@@ -71,7 +72,7 @@ export function startSummary(c: Config, enabled?: string[], env: NodeJS.ProcessE
   return lines.length ? c.collab.prompts.delegation + '\n' + format(c.collab.prompts.startSummary, lines.join('\n')) : ''
 }
 export function definitions(c: Config, enabled?: string[], env: NodeJS.ProcessEnv = process.env): EditorTools['tools'] {
-  const titles = Object.keys(c.agents).filter((a) => forkBackends.includes(agentBackend(c, a)) && availableAgent(c, a, enabled, env)).map((a) => c.agents[a].title)
+  const titles = Object.keys(c.agents).filter((a) => backendCapabilities(agentBackend(c, a)).fork && availableAgent(c, a, enabled, env)).map((a) => c.agents[a].title)
   const joined = titles.length < 2 ? titles.join('') : titles.slice(0, -1).join(', ') + ' and ' + titles.at(-1)
   return c.collab.tools.map((tool) => {
     if (tool.name !== 'session_start') return { ...tool }
@@ -133,7 +134,7 @@ interface RunStart { run: number, start: number, root: string, parent: { session
   handle: string, title: string, profile: string, context: string, agent: string, model: string | null, effort: string | null, mode: string | null }
 type RunOutcome = { outcome: 'ok' | 'failed' | 'closed', errors?: string[], turn?: Block[], reply?: number }
 interface Outgoing { id: string, route: RemoteRoute, mail: Mail }
-interface Mail { handle: string, text: string, source?: string }
+interface Mail { handle: string, text: string, source?: string, id?: string, run?: number }
 export interface CollabHost {
   sessions: Map<string, Session>
   config(): Config
@@ -150,6 +151,8 @@ export interface CollabHost {
   view(session: Session): Promise<void>
   visible(session: Session): Promise<boolean>
   changed(): void
+  /** Publish the receiving session before acknowledging its mailbox. */
+  persist?(): Promise<void>
 }
 export class Collaboration {
   readonly host: CollabHost
@@ -166,6 +169,10 @@ export class Collaboration {
   #reservations = new Map<string, number>()
   #closing = new WeakSet<Session>()
   #deliveries = new Map<Outgoing, AbortController>()
+  #submitting = new Set<string>()
+  #waiting = new Map<Session, () => void>()
+  #claims = new WeakMap<Session, { token: string, batch: Mail[] }>()
+  #timedOut = new WeakSet<Session>()
   #starts = new Map<Session, Set<Promise<unknown>>>()
   #startControllers = new Map<Session, Set<AbortController>>()
   #timer?: NodeJS.Timeout
@@ -264,7 +271,9 @@ export class Collaboration {
       ...(this.starting ? [{ reason: 'child creation in flight' }] : []),
       ...(this.#settling ? [{ reason: 'collaboration delivery in flight' }] : []),
       ...this.pending.map((p) => ({ session: p.target, reason: 'session_ask reply pending' })),
-      ...[...this.mailbox.keys()].map((session) => ({ session, reason: 'mailbox delivery pending' })),
+      // A failed top-level submission can only retry after a new start.
+      ...[...this.mailbox.keys()].filter((id) => this.#submitting.has(id) || this.host.sessions.get(id)?.status !== 'exited')
+        .map((session) => ({ session, reason: 'mailbox delivery pending' })),
       ...this.outgoing.map((p) => ({ session: p.route.session, reason: 'cross-daemon reply pending' })),
     ]
   }
@@ -281,6 +290,7 @@ export class Collaboration {
     const subtree = new Set([session])
     for (const node of subtree) {
       this.#closing.add(node)
+      this.#waiting.get(node)?.()
       node.beginClose()
       for (const controller of this.#startControllers.get(node) ?? []) controller.abort(new Error('Session is closing'))
       for (const child of this.host.sessions.values()) if (child.info.parent === node.id) subtree.add(child)
@@ -311,15 +321,29 @@ export class Collaboration {
     }
     switch (name) {
       case 'sessions': {
-        const sessions = this.list(caller)
-        try {
-          const peers = this.host.hub ? await this.host.hub(caller, '_collab_sessions', {}, signal) as object[] : []
-          return { sessions: [...sessions, ...peers] }
-        } catch (error) {
-          signal.throwIfAborted()
-          return { sessions, note: `Other daemons are unavailable: ${(error as Error).message}` }
+        const limit = p.limit ?? 20, offset = p.offset ?? 0
+        if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 100
+          || typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid limit or offset')
+        if (p.scope !== undefined && p.scope !== 'all' && p.scope !== 'project') throw new Error('Invalid session scope')
+        const local = this.list(caller)
+        const rows = p.scope === 'project' ? local.filter((s) => s.project === caller.root) : local
+        let note: string | undefined
+        if (this.host.hub && p.scope !== 'project') {
+          try {
+            const peers = await this.host.hub(caller, '_collab_sessions', {}, signal) as typeof rows
+            for (const row of peers) rows.push({ ...row, parent: typeof row.parent === 'string' ? row.parent : null })
+          } catch (error) {
+            signal.throwIfAborted()
+            note = `Other daemons are unavailable: ${(error as Error).message}`
+          }
         }
+        const rank = (s: typeof rows[number]) => s.yours ? 0 : ['running', 'awaiting-approval'].includes(s.status) ? 1
+          : s.place === 'here' && s.project === caller.root ? 2 : 3
+        rows.sort((a, b) => rank(a) - rank(b))
+        return { sessions: rows.slice(offset, offset + limit), total: rows.length, note,
+          ...(offset + limit < rows.length ? { nextOffset: offset + limit } : {}) }
       }
+      case 'session_wait': return this.#wait(caller, p, signal)
       case 'session_read': {
         const local = this.find(p.session)
         if (local) return this.read(local, p)
@@ -355,6 +379,76 @@ export class Collaboration {
       default: throw new Error(`Unknown collaboration tool: ${name}`)
     }
   }
+  /** A short all-or-nothing claim on the ordinary mailbox, never a second queue. */
+  #wait(caller: Session, p: Record<string, unknown>, signal: AbortSignal): Promise<string | { text: string, token: string }> {
+    this.assertOpen(caller)
+    const timeout = p.timeout ?? 5
+    if (typeof timeout !== 'number' || !Number.isInteger(timeout) || timeout < 1 || timeout > 10)
+      throw new Error('timeout must be 1 to 10 seconds')
+    if (caller.status !== 'running' || this.#waiting.has(caller) || this.#claims.has(caller)
+      || this.#timedOut.has(caller) || this.#submitting.has(caller.id))
+      throw new Error('Cannot wait again now. End the turn for automatic delivery. Do not poll.')
+    if (!Array.isArray(p.handles) || !p.handles.length) throw new Error('Name your child sessions in handles')
+    // Pin run identities even after the child closes or its handle is reused.
+    const runs = p.handles.map((name) => {
+      if (typeof name !== 'string') throw new Error('Expected a child handle')
+      const handle = name.replace(/^@/, '')
+      const ids = [
+        ...this.pending.filter((e) => e.asker === caller.id && e.handle === handle && !e.route).map((e) => e.run),
+        ...(this.mailbox.get(caller.id) ?? []).filter((m) => m.handle === handle
+          && !(m.id && caller.acceptedMail.has(m.id))).map((m) => m.run),
+      ].filter((id): id is number => id !== undefined)
+      if (ids.length !== 1) throw new Error('Expected a unique, unconsumed child of this session')
+      return ids[0]
+    })
+    if (new Set(runs).size !== runs.length) throw new Error('Duplicate child handle')
+    return new Promise((resolve, reject) => {
+      const clear = () => {
+        clearTimeout(timer)
+        signal.removeEventListener('abort', check)
+        this.#waiting.delete(caller)
+      }
+      const check = () => {
+        if (signal.aborted || this.#stopped || this.#closing.has(caller) || caller.status !== 'running') {
+          clear()
+          reject(new Error('Wait cancelled. Results remain scheduled for automatic delivery.'))
+          return
+        }
+        const mail = this.mailbox.get(caller.id) ?? []
+        const found = mail.filter((m) => m.run !== undefined && runs.includes(m.run))
+        if (found.length !== runs.length) {
+          const blocked = this.pending.some((e) => e.run !== undefined && runs.includes(e.run)
+            && this.host.sessions.get(e.target)?.asks.size)
+          if (blocked) {
+            clear()
+            this.#timedOut.add(caller)
+            resolve('A child needs user input. End the turn for automatic delivery. Do not poll.')
+          }
+          return
+        }
+        clear()
+        // The stdio bridge acknowledges a successful write. Until then, a
+        // dropped connection or daemon restart leaves the mailbox intact.
+        const token = randomUUID()
+        this.#claims.set(caller, { token, batch: found })
+        resolve({ text: found.map((m) => m.text).join('\n\n---\n\n'), token })
+      }
+      const timer = setTimeout(() => {
+        clear()
+        this.#timedOut.add(caller)
+        resolve('Timed out. End this turn for automatic mailbox delivery. Do not poll.')
+      }, timeout * 1000)
+      this.#waiting.set(caller, check)
+      signal.addEventListener('abort', check, { once: true })
+      check()
+    })
+  }
+  confirmWait(caller: Session, token: unknown): void {
+    const claim = this.#claims.get(caller)
+    if (!claim || claim.token !== token) return
+    this.#claims.delete(caller)
+    this.#removeMail(caller, claim.batch)
+  }
   #rate(caller: Session, p: Record<string, unknown>): string {
     if (!Number.isSafeInteger(p.run) || (p.run as number) < 1) throw new Error('run must be a positive integer')
     if (!Number.isInteger(p.score) || (p.score as number) < 0 || (p.score as number) > 10) throw new Error('score must be an integer from 0 to 10')
@@ -369,11 +463,17 @@ export class Collaboration {
     return [...this.host.sessions.values()].find((s) => this.#handle(s) === name.replace(/^@/, '') || s.id === name)
   }
   list(caller?: Session) {
+    const children = new Map<string, string[]>()
+    for (const s of this.host.sessions.values()) if (typeof s.info.parent === 'string') {
+      const list = children.get(s.info.parent) ?? []
+      list.push('@' + this.#handle(s))
+      children.set(s.info.parent, list)
+    }
     return [...this.host.sessions.values()].map((s) => ({ id: '@' + this.#handle(s), session: s.id,
       agent: s.agent, place: 'here', title: s.info.title ?? this.#handle(s), project: s.root,
-      status: this.#status(s), turns: turns(s).length, yours: s === caller,
+      status: this.#status(s), turns: s.blocks.reduce((n, b) => n + Number(b.type === 'user'), 0), yours: s === caller,
       parent: this.host.sessions.has(String(s.info.parent)) ? '@' + this.#handle(this.host.sessions.get(String(s.info.parent))!) : null,
-      children: [...this.host.sessions.values()].filter((c) => c.info.parent === s.id).map((c) => '@' + this.#handle(c)) }))
+      children: children.get(s.id) ?? [] }))
   }
   /** Editor-only ingress; confirmation belongs to the asking daemon. */
   remoteAsk(target: Session, prompt: string, route: RemoteRoute, origin: { handle: string, agent: string }): string {
@@ -390,9 +490,16 @@ export class Collaboration {
     if (this.receipts.has(id)) return
     this.receipts.add(id)
     const target = this.host.sessions.get(route.session)
+    const previous = this.mailbox.get(route.session)
     if (target && !this.#closing.has(target)) this.mailbox.set(route.session,
-      [...this.mailbox.get(route.session) ?? [], mail])
-    this.save(); this.schedule()
+      [...previous ?? [], { handle: mail.handle, text: mail.text, source: mail.source, id }])
+    try { this.save() } catch (error) {
+      this.receipts.delete(id)
+      if (previous) this.mailbox.set(route.session, previous)
+      else this.mailbox.delete(route.session)
+      throw error
+    }
+    this.schedule()
   }
   read(s: Session, p: Record<string, unknown>): string {
     const tools = p.tools ?? 'summary'
@@ -649,9 +756,7 @@ export class Collaboration {
       this.assertOpen(caller)
       if (fork) await caller.backend.flush?.()
       signal.throwIfAborted(); this.assertOpen(caller)
-      const cap = Math.max(0, modes.indexOf(caller.settings.mode ?? 'plan'))
-      const requested = modes.indexOf(profile.mode ?? '')
-      const settings = { model: profile.model, effort: profile.effort, mode: modes[Math.min(cap, requested < 0 ? cap : requested)] }
+      const settings = { model: profile.model, effort: profile.effort, mode: limitChildMode(caller.settings.mode, profile.mode) }
       const run = ++this.runs
       child = this.host.create(profile.agent, caller.root, settings, { parent: caller.id, run,
         parentSession: caller.resumeId(), profile: context === 'fork' ? sessionProfile(caller) : name, named: true, title: p.title ?? prompt.slice(0, 80),
@@ -675,7 +780,7 @@ export class Collaboration {
       const canDelegate = this.tools({ tools: [], readOnly: [] }, child.root, child).tools.some((tool) => tool.name === 'session_start')
       this.#send(child, caller, text, canDelegate
         ? taskNote.replace("You can't start sessions yourself.", 'You may start only the bounded helper profiles listed in your session_start tool. Wait for their results before your final reply.')
-        : taskNote)
+        : taskNote, prompt)
       return this.#prompt('started', this.#handle(child), this.#title(child), context) + note
     } catch (error) {
       if (child && this.active.has(child.id)) this.#logRun(child, this.#closing.has(caller) || this.#closing.has(child)
@@ -684,15 +789,24 @@ export class Collaboration {
       throw error
     } finally { release() }
   }
-  #send(target: Session, asker: Session, text: string, hidden: string): void {
+  #send(target: Session, asker: Session, text: string, hidden: string, delegation?: string): void {
     this.assertOpen(target); this.assertOpen(asker)
     const block = target.newId('user')
     const run = this.active.get(target.id)?.parent.session === asker.id ? this.active.get(target.id)!.run : undefined
     this.pending.push({ target: target.id, asker: asker.id, block, handle: this.#handle(target), ...(run ? { run } : {}) })
     this.save()
-    target.sendMessage(text, '@' + this.#handle(asker), hidden, block)
+    target.sendMessage(text, '@' + this.#handle(asker), hidden, block, delegation)
   }
-  event(_session: Session, event: SessionEvent): void {
+  event(session: Session, event: SessionEvent): void {
+    if (event.type === 'ask/add' && typeof session.info.parent === 'string') {
+      const parent = this.host.sessions.get(session.info.parent)
+      if (parent) this.#waiting.get(parent)?.()
+    }
+    if (event.type === 'status' && event.status !== 'running') {
+      this.#claims.delete(session)
+      this.#timedOut.delete(session)
+      this.#waiting.get(session)?.()
+    }
     if (event.type === 'status' || event.type === 'block/remove') this.schedule()
   }
   schedule(): void {
@@ -750,11 +864,12 @@ export class Collaboration {
         this.pending = this.pending.filter((e) => e !== entry)
         if (target && run?.run === entry.run) this.#logRun(target, { outcome: errors.length ? 'failed' : 'ok',
           errors: [...new Set(errors.map(({ notice }) => notice.kind))], turn, reply: [...(text?.text ?? '').trim()].length })
-        const mail = { handle, text: reply, source: entry.target }
+        const mail = { handle, text: reply, source: entry.target, id: entry.block, run: entry.run }
         if (entry.route) this.outgoing.push({ id: entry.block, route: entry.route, mail })
         else this.mailbox.set(asker!.id, [...this.mailbox.get(asker!.id) ?? [], mail])
         this.save()
         // Persist the reply before teardown, preserving this completed result.
+        if (asker && !entry.route) this.#waiting.get(asker)?.()
         if (close) await this.host.close(target!, true)
       }
       for (const entry of [...this.outgoing]) {
@@ -772,14 +887,50 @@ export class Collaboration {
       for (const [id, mail] of this.mailbox) {
         const s = this.host.sessions.get(id)
         if (!s || this.#closing.has(s)) { this.mailbox.delete(id); continue }
-        if (s.status !== 'idle' || s.queue.length) continue
-        this.mailbox.delete(id); this.save()
-        s.sendMessage(mail.map((m) => m.text).join('\n\n---\n\n'), mail.length > 1 ? '会话回复' : '@' + mail[0].handle, this.#prompt('mailbox'))
+        if (s.status !== 'idle' || s.busy() || s.queue.length || this.#submitting.has(id)) continue
+        // Do not serialize unrelated parents behind a slow backend submission.
+        this.#submitting.add(id)
+        void this.#deliver(s, mail).finally(() => this.#submitting.delete(id))
       }
       this.save()
     } finally {
       this.#settling = false
       if (this.#settleAgain) { this.#settleAgain = false; this.schedule() }
+    }
+  }
+  async #deliver(s: Session, batch: Mail[]): Promise<void> {
+    try {
+      // A legacy mailbox has no block IDs. Assign and persist them before use.
+      if (batch.some((m) => !m.id)) {
+        for (const m of batch) m.id ??= s.newId('user')
+        this.save()
+      }
+      const pending = batch.filter((m) => !s.acceptedMail.has(m.id!))
+      if (pending.length && !await s.deliverMail(pending.map((m) => m.id!),
+        pending.map((m) => m.text).join('\n\n---\n\n'),
+        pending.length > 1 ? '会话回复' : '@' + pending[0].handle, this.#prompt('mailbox'))) return
+      // A restored accepted ID means the session write won the race with a
+      // crash before mailbox cleanup. Never submit that message a second time.
+      if (!s.info.parent) await this.host.persist?.()
+      if (this.#stopped || this.#closing.has(s)) return
+      this.#removeMail(s, batch)
+      for (const m of batch) s.acceptedMail.delete(m.id!)
+      this.schedule()
+    } catch (error) {
+      // Preserve the batch and its in-memory receipts for the next retry.
+      if (!this.#stopped && !this.#closing.has(s)) s.addBlock({ id: s.newId('notice'), type: 'notice',
+        notice: { kind: 'backend-error', level: 'error', args: { message: String(error) } } })
+    }
+  }
+  #removeMail(s: Session, batch: Mail[]): void {
+    const current = this.mailbox.get(s.id) ?? []
+    const consumed = new Set(batch)
+    const keep = current.filter((m) => !consumed.has(m))
+    if (keep.length) this.mailbox.set(s.id, keep)
+    else this.mailbox.delete(s.id)
+    try { this.save() } catch (error) {
+      this.mailbox.set(s.id, current)
+      throw error
     }
   }
   #model(s: Session): string | null {
@@ -931,6 +1082,7 @@ export class Collaboration {
   }
   stop(): void {
     this.#stopped = true; clearTimeout(this.#timer)
+    for (const check of this.#waiting.values()) check()
     for (const p of this.#naming) p.kill()
   }
 }

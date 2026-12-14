@@ -82,7 +82,9 @@ export interface Notice {
 export type Block =
   | { id: string, type: 'user', text: string, images?: string[],
       /** Number of historical images when the original paths are unavailable. */
-      imageCount?: number, origin?: string }
+      imageCount?: number, origin?: string,
+      /** Parent's task alone, never its handoff or a peer's reply. */
+      delegation?: string }
   | { id: string, type: 'text', kind: 'assistant' | 'thinking', text: string, done: boolean }
   | { id: string, type: 'tool', view: ToolView, status: ToolStatus, output?: string }
   | { id: string, type: 'notice', notice: Notice }
@@ -120,6 +122,8 @@ export type Ask =
   | { id: string, type: 'question', tool?: string, questions: Question[] }
 
 export interface Answer {
+  /** Internal denial feedback for adapters that can pass a reason to the agent. */
+  revise?: string
   /** For an approval. */
   choice?: ChoiceId
   /** For questions: one entry per question, in order. */
@@ -471,7 +475,10 @@ export interface EditorNotifications {
   'usage/quota': QuotaReading
 }
 /** MCP cancellation references the socket request id, as in MCP stdio. */
-export interface McpNotifications { 'notifications/cancelled': { requestId: number } }
+export interface McpNotifications {
+  'notifications/cancelled': { requestId: number }
+  'mcp/waitDelivered': { token: string }
+}
 export interface EditorRequests { 'editor/call': [EditorCall, {
   ok: boolean, result?: unknown, pending?: string, error?: string
 }] }

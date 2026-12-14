@@ -115,6 +115,7 @@ test('profile MCP lists, direct calls, instructions and approval flags use the a
       assert.equal(names.includes('eval'), !readonly)
       assert.equal(names.includes('session_start'), !readonly)
       assert.equal(names.includes('session_rate'), !readonly)
+      assert.equal(names.includes('session_wait'), !readonly)
       assert.equal(names.includes('session_ask'), !readonly)
       const s = x.daemon.sessions.get(id)!
       const args = launchArgs(s).join(' ')
@@ -123,7 +124,7 @@ test('profile MCP lists, direct calls, instructions and approval flags use the a
       if (readonly) {
         assert.doesNotMatch(hello.instructions, /start them|delegate it|call eval/)
         assert.doesNotMatch(mcpInstructions(names), /call alert|call reload|operations: eval/)
-        for (const name of ['eval', 'render', 'reload', 'session_start', 'session_ask', '_session_open']) {
+        for (const name of ['eval', 'render', 'reload', 'session_start', 'session_wait', 'session_ask', '_session_open']) {
           await assert.rejects(peer.request('mcp/call', { name, arguments: {} }), /not allowed/)
         }
       } else {
@@ -386,7 +387,8 @@ test('mail arriving during provider startup waits for idle and reaches the new b
     assert.ok(!root.blocks.some((b) => b.type === 'user' && b.text.includes('startup-result')))
     gate.resolve(); await selecting
     // Status events must reschedule settlement without an explicit settle call.
-    await until(() => root.blocks.some((b) => b.type === 'user' && b.text.includes('startup-result')) && !root.busy() && !root.operating)
+    await until(() => root.blocks.some((b) => b.type === 'user' && b.text.includes('startup-result'))
+      && !root.busy() && !root.operating && !x.daemon.collab.mailbox.has(id))
     assert.equal(newSend.mock.callCount(), 1); assert.equal(oldSend.mock.callCount(), 0)
     assert.match(newSend.mock.calls[0].arguments[0], /startup-result/)
     assert.equal(x.daemon.collab.mailbox.has(id), false)
@@ -817,4 +819,39 @@ test('beginClose revokes queued and in-flight outgoing results and rejects late 
   assert.equal(deliveries, 1); assert.equal(aborted, true)
   assert.deepEqual(collab.outgoing, []); assert.equal(collab.mailbox.size, 0)
   await x.client.request('session/stop', { id })
+})
+
+
+test('unrestricted selection probes only the target identity while all picker still probes every identity', async (t) => {
+  const x = await setup(t, c => {
+    c.agents.unrelated = { title: 'Unrelated', backend: 'codex', executable: process.execPath }
+  })
+  const marker = join(x.dir, 'unrelated-probe')
+  const cli = join(x.dir, 'unrelated.mjs')
+  // Use a fake executable with a shebang: model discovery supplies app-server first.
+  await writeFile(cli, '#!' + process.execPath + '\nimport { writeFileSync } from "node:fs"; writeFileSync(' + JSON.stringify(marker) + ', "started"); process.exit(1)\n', { mode: 0o700 })
+  x.daemon.configuration.value.agents.unrelated.executable = cli
+  const { id } = await x.open({ agent: 'echo' })
+  await x.client.request('session/select', { id, agent: 'echo', model: null, unrestricted: true })
+  await assert.rejects(readFile(marker), { code: 'ENOENT' })
+  await x.client.request('session/select', { id, agent: 'codex', model: 'fake-cheap', unrestricted: true })
+  await assert.rejects(readFile(marker), { code: 'ENOENT' })
+  await x.client.request('session/models', { id, scope: 'all' })
+  assert.equal(await readFile(marker, 'utf8'), 'started')
+})
+
+test('guardian child concrete selection preserves guardian and cannot raise its permission cap', async (t) => {
+  const x = await setup(t)
+  const parent = await x.open({ agent: 'echo', settings: { mode: 'auto' } })
+  const capped = await x.open({ agent: 'echo', parent: parent.id, settings: { mode: 'full' } })
+  assert.equal(x.daemon.sessions.get(capped.id)!.settings.mode, 'auto')
+  const { id } = await x.open({ agent: 'echo', parent: parent.id, settings: { mode: 'guardian' } })
+  const s = x.daemon.sessions.get(id)!
+  const selected = await x.client.request('session/select', {
+    id, agent: 'echo', model: null, unrestricted: true, preserveProfile: true, mode: 'full',
+  })
+  assert.equal(selected.settings.mode, 'guardian')
+  assert.equal(s.settings.mode, 'guardian')
+  await x.client.request('session/select', { id, agent: 'echo', model: null, unrestricted: true, mode: 'full' })
+  assert.equal(s.settings.mode, 'guardian')
 })

@@ -66,6 +66,22 @@ async function setup(t: import('node:test').TestContext, options: {
   return { dir, daemon, editor, calls, child, wait, request, send, id }
 }
 
+test('stdio session_wait acknowledges only the selected results and keeps receipt metadata private', async (t) => {
+  const { daemon, request, id } = await setup(t)
+  const parent = daemon.sessions.get(id)!
+  parent.setStatus('running')
+  daemon.collab.mailbox.set(id, [
+    { handle: 'one', run: 1, id: 'a', text: 'finished one' },
+    { handle: 'two', run: 2, id: 'b', text: 'finished two' },
+  ])
+  const result = await request('tools/call', { name: 'session_wait', arguments: { handles: ['@one'] } })
+  assert.deepEqual(result, { content: [{ type: 'text', text: 'finished one' }] })
+  // The next request is ordered behind the write confirmation on this socket.
+  await request('tools/list')
+  assert.deepEqual(daemon.collab.mailbox.get(id)?.map((m) => m.id), ['b'])
+  parent.setStatus('idle')
+})
+
 test('stdio initialize, list, caller identity, deferred polling, errors, list changes and offline cache', async (t) => {
   const { dir, daemon, editor, calls, request, wait, id } = await setup(t)
   const init = await request('initialize')

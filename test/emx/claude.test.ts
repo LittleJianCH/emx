@@ -11,7 +11,7 @@ import type { TestContext } from 'node:test'
 import { ClaudeTotals, encodePath, entries, historyPage, rawJsonField, resultText, toolView } from '../../emx/backends/claude.ts'
 import { DaemonServer } from '../../emx/daemon/server.ts'
 import { SocketClient } from './client.ts'
-import type { OpenParams, Usage } from '../../emx/daemon/protocol.ts'
+import type { Answer, OpenParams, Usage } from '../../emx/daemon/protocol.ts'
 
 const editorTools = {
   tools: [{ name: 'context', description: 'Context', inputSchema: { type: 'object' } },
@@ -541,6 +541,31 @@ test('a resumed process reports its own usage when restored model totals are unk
   for (const text of ['first resumed turn', 'next turn']) {
     const events = await send(text)
     assert.equal(daemon.usage.report({range: 'all'}).total.tokens, 14 * ++turns)
+  }
+})
+
+test('Claude returns revise as a native tool denial only for explicit deny with a nonempty reason', async (t) => {
+  const { session, send, calls } = await setup(t)
+  const reason = 'Use a temporary directory.\n请保留用户文件 "a".\u2028Retry\u2029safely.'
+  for (const [answer, message, executed] of [
+    [{ choice: 'deny', revise: reason }, reason, false],
+    [{ choice: 'deny' }, 'The user declined this operation.', false],
+    [{ choice: 'deny', revise: '' }, 'The user declined this operation.', false],
+    [{ choice: 'deny', revise: ' \n ' }, 'The user declined this operation.', false],
+    [{ revise: reason }, 'The user declined this operation.', false],
+    [{ choice: 'allow', revise: reason }, undefined, true],
+    [{ choice: 'always', revise: reason }, undefined, true],
+  ] as [Answer, string | undefined, boolean][]) {
+    session.ask = async () => answer
+    await send('approval')
+    const log = await calls()
+    const response = log.filter((m) => m.type === 'control_response').at(-1).response.response
+    assert.equal(response.behavior, executed ? 'allow' : 'deny')
+    assert.equal(response.message, message)
+    const decision = log.filter((m) => m.type === 'tool-decision').at(-1)
+    assert.equal(decision.executed, executed)
+    assert.equal(decision.reason, message)
+    if (!executed) assert.equal((session.index.get('ask-tool') as any).status, 'declined')
   }
 })
 

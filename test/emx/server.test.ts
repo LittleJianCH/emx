@@ -4,6 +4,7 @@ import './fixtures/environment.ts'
 import * as assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import * as fs from 'node:fs'
+import fsSync from 'node:fs'
 import promises from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -17,6 +18,10 @@ import type { DaemonClient } from './client.ts'
 
 async function open(t: TestContext) {
   const dir = fs.mkdtempSync(join(tmpdir(), 'emx-save-'))
+  fs.mkdirSync(join(dir, 'emx'))
+  fs.writeFileSync(join(dir, 'emx/config.json'), JSON.stringify({
+    collab: { handleCommand: [], agentHandleCommands: {} }, usage: { pollInterval: 0 },
+  }))
   const daemon = new DaemonServer({ varDir: dir })
   t.after(async () => {
     await daemon.stop()
@@ -84,7 +89,7 @@ test('slow saves have one writer and at most one pending snapshot of the latest 
     unblock()
     await Promise.all([first, pending])
     assert.equal(maximum, 1)
-    assert.equal(writes, 4, 'only two snapshots, each with a transcript and a table')
+    assert.equal(writes, 2, 'only the two changed transcripts are written; the index is unchanged')
     assert.equal(savedText(), 'first' + 'x'.repeat(10))
   } finally { unblock() }
 })
@@ -97,11 +102,15 @@ test('a failed shutdown save and a failed backend stop still stop other backends
   const script = `
     import { DaemonServer } from ${JSON.stringify(serverModule)}
     import { Session } from ${JSON.stringify(sessionModule)}
-    import { writeFileSync, existsSync } from 'node:fs'
+    import { mkdirSync, writeFileSync, existsSync } from 'node:fs'
     import { join } from 'node:path'
     import assert from 'node:assert/strict'
     const dir = process.argv[1]
     const logs = []
+    mkdirSync(join(dir, 'emx'))
+    writeFileSync(join(dir, 'emx/config.json'), JSON.stringify({
+      collab: { handleCommand: [], agentHandleCommands: {} }, usage: { pollInterval: 0 }
+    }))
     const daemon = new DaemonServer({ varDir: dir, log: message => logs.push(message) })
     await daemon.start()
     for (const id of ['session-first', 'session-second']) {
@@ -213,4 +222,137 @@ test('session/open retries share a creation id across pending startup, reconnect
     release({ ...process.env }); await client?.close(); await daemon.stop()
     fs.rmSync(dir, { recursive: true, force: true })
   }
+})
+
+
+test('unchanged top-level sessions and children are not cloned or written, including shutdown', async (t) => {
+  const { daemon, session, client } = await open(t)
+  const { id } = await client.request('session/open', { agent: 'echo', root: '' })
+  const other = daemon.sessions.get(id)!
+  const child = await client.request('session/open', { agent: 'echo', root: '', parent: session.id })
+  await daemon.persist()
+  const clean = t.mock.method(other, 'transcript')
+  const dirty = t.mock.method(session, 'transcript')
+  const nested = t.mock.method(daemon.sessions.get(child.id)!, 'transcript')
+  const write = t.mock.method(promises, 'writeFile')
+  const syncWrite = t.mock.method(fsSync, 'writeFileSync')
+  syncBuiltinESMExports()
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
+  await daemon.persist()
+  assert.equal(write.mock.callCount(), 0)
+  session.append('stream', 'changed')
+  await daemon.persist()
+  assert.equal(dirty.mock.callCount(), 1)
+  assert.equal(clean.mock.callCount(), 0)
+  assert.equal(nested.mock.callCount(), 0)
+  assert.equal(write.mock.callCount(), 1)
+  await daemon.persist()
+  await daemon.stop()
+  assert.equal(dirty.mock.callCount(), 1, 'shutdown reuses the saved version')
+  assert.equal(clean.mock.callCount(), 0)
+  assert.equal(syncWrite.mock.calls.filter(c => String(c.arguments[0]).includes('/sessions')).length, 0)
+})
+
+test('failed index publication retries the entire batch before confirming dirty versions', async (t) => {
+  const { daemon, session, savedText } = await open(t)
+  const rename = promises.rename
+  let fail = true
+  const publications: string[] = []
+  t.mock.method(promises, 'rename', async (...args: Parameters<typeof rename>) => {
+    const file = String(args[1])
+    publications.push(file)
+    if (file.endsWith('/sessions.json') && fail) { fail = false; throw new Error('injected index failure') }
+    return rename(...args)
+  })
+  syncBuiltinESMExports()
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
+  session.append('stream', 'retry')
+  session.setInfo({ title: 'new metadata' })
+  await assert.rejects(daemon.persist(), /injected index failure/)
+  const clone = t.mock.method(session, 'transcript')
+  await daemon.persist()
+  assert.equal(clone.mock.callCount(), 0, 'retry reuses the unchanged snapshot')
+  assert.equal(savedText(), 'retry')
+  assert.deepEqual(publications.map(file => file.endsWith('/sessions.json') ? 'index' : 'transcript'),
+    ['transcript', 'index', 'transcript', 'index'])
+  const writes = publications.length
+  await daemon.persist()
+  assert.equal(publications.length, writes)
+})
+
+test('failed transcript write retains dirty state and deadline changes survive a slow write', async (t) => {
+  const { daemon, session, savedText } = await open(t)
+  const write = promises.writeFile
+  let fail = true
+  t.mock.method(promises, 'writeFile', async (...args: Parameters<typeof write>) => {
+    if (fail) { fail = false; throw new Error('injected transcript failure') }
+    return write(...args)
+  })
+  syncBuiltinESMExports()
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
+  session.append('stream', 'failed')
+  await assert.rejects(daemon.persist(), /injected transcript failure/)
+  await daemon.persist()
+  assert.equal(savedText(), 'failed')
+  let release!: () => void
+  const blocked = new Promise<void>(resolve => { release = resolve })
+  let begin!: () => void
+  const began = new Promise<void>(resolve => { begin = resolve })
+  let first = true
+  t.mock.method(promises, 'writeFile', async (...args: Parameters<typeof write>) => {
+    if (first) { first = false; begin(); await blocked }
+    return write(...args)
+  })
+  syncBuiltinESMExports()
+  try {
+    session.append('stream', '-old')
+    const saving = daemon.persist()
+    await began
+    session.append('stream', '-new')
+    await delay(250) // The ordinary 200 ms deadline queues the follow-up.
+    release()
+    await saving
+    await daemon.persist()
+    assert.equal(savedText(), 'failed-old-new')
+  } finally { release() }
+})
+
+test('first save and restored sessions establish a clean version without losing later changes', async (t) => {
+  const { daemon, session } = await open(t)
+  const dir = daemon.varDir
+  session.append('stream', 'before-restart')
+  // Shutdown must save dirty content synchronously.
+  await daemon.stop()
+  const next = new DaemonServer({ varDir: dir })
+  t.after(() => next.stop())
+  await next.start()
+  const restored = next.sessions.get(session.id)!
+  const file = join(dir, 'emx/sessions', session.id + '.json')
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).blocks[0].text, 'before-restart')
+  const clone = t.mock.method(restored, 'transcript')
+  await next.persist()
+  assert.equal(clone.mock.callCount(), 0)
+  restored.append('stream', '-after')
+  await next.persist()
+  assert.equal(clone.mock.callCount(), 1)
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).blocks[0].text, 'before-restart-after')
+  await next.stop()
+})
+
+
+test('a failed deadline save retries without another session change', async (t) => {
+  const { daemon, session, savedText } = await open(t)
+  const write = promises.writeFile
+  let attempts = 0
+  t.mock.method(promises, 'writeFile', async (...args: Parameters<typeof write>) => {
+    if (++attempts === 1) throw new Error('transient deadline failure')
+    return write(...args)
+  })
+  syncBuiltinESMExports()
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
+  session.append('stream', 'automatic-retry')
+  for (let i = 0; i < 100 && savedText() !== 'automatic-retry'; i++) await delay(10)
+  assert.equal(savedText(), 'automatic-retry')
+  assert.equal(attempts, 2)
+  await daemon.persist()
 })

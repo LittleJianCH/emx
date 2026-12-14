@@ -258,7 +258,10 @@ policy when no profile is present.
 
 `session/models` lists the current profile candidates across providers, or
 all enabled provider catalogs with `scope: "all"`. `session/select` validates
-candidate membership, disabled entries and availability. An unrestricted
+candidate membership, disabled entries and availability. For an unrestricted
+selection it queries only the target agent's catalog. Static adapter properties
+come from `emx/backends/capabilities.ts`, keyed by resolved protocol kind.
+An unrestricted
 selection uses orchestrator capabilities. With `preserveProfile: true`, an
 unrestricted selection may only change the current agent's model and effort;
 it keeps the existing profile, tools and permission mode. It rejects an
@@ -305,7 +308,12 @@ UI prose: see Localization.
 
 Sessions persist as `<var>/emx/sessions.json` (`sessions`: id, agent, root,
 info, settings, resume id; `creations`: key, id, state, update time, error) and one `<var>/emx/sessions/<id>.json` per transcript
-(blocks, queue, capabilities). Writes are debounced and atomic. Children are
+(blocks, queue, capabilities and pending mailbox receipts). Writes are
+debounced and atomic per file. Each top-level session has a version. The
+daemon serializes changed versions, publishes their transcripts, then
+publishes the index if its contents changed. Only a successful batch
+advances the saved versions. Concurrent changes remain dirty for the next
+save, and failed batches retry even after streaming stops. Children are
 not persisted: after a daemon crash they have no resumable native
 transcript, so the restored table contains only top-level sessions. A
 restored session is `idle` with a new epoch, no asks and its queued messages;
@@ -670,10 +678,20 @@ answer. There are two ask types:
 The first answer wins; a late answer gets `{stale: true}`. An interrupted or
 stopped session cancels its asks.
 
+Guardian reads chronological evidence without model thinking. Direct human
+messages and the explicit task of a parent-to-child delegation take priority
+within the prompt budget. Reports, handoff history and tool output cannot
+grant permission. Changes to authority or historical order rebuild the warm
+reviewer's context. A missing constraint, failed review or explicit
+`ask_user` falls back to a human. Claude and Pi can send one `revise`
+reason back as a denied tool call per turn. A new proposal is reviewed
+again. Further corrections and unsupported adapters go to the user. Idle
+hibernation releases the worker.
+
 The daemon builds a sorted read-only set from each session's allowed
 profile tools: editor methods explicitly audited with `:read-only` (`context`,
-`buffers`, `read_buffer`, `diagnostics`), collaboration's `sessions` and
-`session_read`, and `config_read` on host daemons. These calls need no
+`buffers`, `read_buffer`, `diagnostics`), collaboration's `sessions`,
+`session_read` and `session_rate`, and `config_read` on host daemons. These calls need no
 approval. Claude receives exact comma-separated `mcp__emacs__<name>` entries
 in `--allowedTools`, after other flags, without wildcards. Codex receives
 `-c mcp_servers.emacs.tools.<name>.approval_mode="approve"` for each name,
@@ -705,9 +723,9 @@ a session that can.
 
 ## Collaboration
 
-The daemon serves the five collaboration tools directly:
-`sessions`, `session_read`, `session_ask`, `session_start` and
-`session_stop`. Their definitions come from `collab.tools` in configuration;
+The daemon serves `sessions`, `session_read`, `session_ask`, `session_start`,
+`session_stop`, `session_rate` and `session_wait`. The definitions come from
+`collab.tools` in configuration. Older six-tool overlays omit `session_wait`.
 `session_start`'s description is extended with `collab.startGuidance` and
 the helper profiles allowed by the caller's role and available at its place.
 The session profile controls both advertised MCP tools and daemon-side
@@ -792,6 +810,19 @@ is idle, the mailbox delivers every waiting reply as one message, with a
 hidden note saying it came from Emacs rather than the user. Hidden notes and
 the visible user text are kept separately in the transcript and queue, so a
 later echo of the user block cannot reveal a note.
+
+Each reply has a stable ID. Submission keeps the batch in the mailbox
+until the backend accepts it and, for a top-level session, the daemon
+publishes the receiving transcript with those IDs. Recovery skips IDs
+already present in that transcript. A crash between CLI acceptance and
+publication can still repeat an external operation. An exited recipient's
+durable mail can wait for a daemon restart.
+
+`session_wait` claims a complete set of direct child replies from this same
+mailbox. The stdio bridge sends `mcp/waitDelivered` with a private token
+after writing the tool result. Only the bound session can confirm it.
+Unconfirmed claims expire when the turn ends. Timeout or a child approval
+returns control to the caller and prevents polling for the rest of the turn.
 
 `session_read` formats the latest turns with `tools` set to `none`,
 `summary` or `full`, clips text at `collab.textLimit`, and pages backwards

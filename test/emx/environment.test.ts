@@ -118,7 +118,7 @@ console.log(JSON.stringify({PATH:(fs.existsSync('disabled')?'/missing':path.join
       daemon.collab.projectEnvironment(parent.root).PATH)
     const parentTools = parent.editorTools(), childTools = child.editorTools()
     assert.deepEqual(childTools.tools, parentTools.tools.filter((tool) =>
-      tool.name !== 'session_start' && tool.name !== 'session_ask' && tool.name !== 'session_rate'))
+      tool.name !== 'session_start' && tool.name !== 'session_ask' && tool.name !== 'session_rate' && tool.name !== 'session_wait'))
     assert.deepEqual(childTools.readOnly, parentTools.readOnly.filter((name) => name !== 'session_rate'))
     await assert.rejects(daemon.collab.call(child, 'session_start',
       { profile: 'project-worker', prompt: 'not allowed' }, new AbortController().signal),

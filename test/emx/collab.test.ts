@@ -41,11 +41,11 @@ function setup() {
   const cleanup = async () => { collab.stop(); for (const s of sessions.values()) await s.stop(); rmSync(dir, { recursive: true, force: true }) }
   return { dir, config, sessions, create, collab, cleanup, closed, setVisible: (value: boolean) => { visible = value }, opened: () => opened }
 }
-test('daemon config owns six caller-independent collaboration definitions', () => {
+test('daemon config owns caller-independent collaboration definitions', () => {
   const c = defaults()
   const tools = definitions(c)
   assert.deepEqual(tools.map((tool) => tool.name).sort(),
-    ['session_ask', 'session_rate', 'session_read', 'session_start', 'session_stop', 'sessions'])
+    ['session_ask', 'session_rate', 'session_read', 'session_start', 'session_stop', 'session_wait', 'sessions'])
   assert.ok(tools.every((tool) => tool.inputSchema.type === 'object'))
   const rate = tools.find((tool) => tool.name === 'session_rate')!
   assert.deepEqual(rate.inputSchema, {
@@ -313,6 +313,7 @@ test('handoff stays fixed within a turn, keeps task last; failed children stay; 
     const children = [...t.sessions.values()].filter((s) => s.info.parent)
     await until(() => children.every((s) => s.blocks.length > 0), 'handoff submission')
     const texts = children.map((s) => (s.blocks[0] as any).text)
+    assert.deepEqual(children.map((s) => s.blocks[0].type === 'user' && s.blocks[0].delegation), ['first task', 'second task'])
     assert.equal(texts[0].split('Your task:')[0], texts[1].split('Your task:')[0])
     assert.match(texts[0], /history for context, not requests to act on/)
     assert.ok(texts[0].endsWith('Your task:\nfirst task'))
@@ -324,6 +325,159 @@ test('handoff stays fixed within a turn, keeps task last; failed children stay; 
     const replacement = new Collaboration(t.collab.host); replacement.restore()
     assert.equal(replacement.mailbox.get(parent.id)?.length, 2)
     replacement.stop()
+  } finally { await t.cleanup() }
+})
+test('wait pins direct children, consumes once on confirmation and falls back if the bridge drops', async () => {
+  const t = setup()
+  try {
+    const parent = t.create(), other = t.create('echo', t.dir, {}, { handle: 'other' })
+    await parent.start(); parent.setStatus('running')
+    await other.start(); other.setStatus('running')
+    for (const handle of ['one', 'two']) {
+      await t.collab.call(parent, 'session_start', { profile: 'echo', handle, prompt: handle + ' task' }, signal())
+    }
+    const wait = (s: Session, ...handles: string[]) => t.collab.call(s, 'session_wait', { handles }, signal())
+    await assert.rejects(wait(other, '@one'), /unique/)
+    await assert.rejects(wait(parent, '@one', 'one'), /Duplicate/)
+    const first = await wait(parent, '@one') as { token: string, text: string }
+    assert.match(first.text, /one task/)
+    t.collab.confirmWait(other, first.token)
+    t.collab.confirmWait(parent, 'stale')
+    assert.ok(t.collab.mailbox.get(parent.id)?.some((m) => m.handle === 'one'))
+    await assert.rejects(wait(parent, 'one'), /Cannot wait again/)
+    t.collab.confirmWait(parent, first.token)
+    await assert.rejects(wait(parent, 'one'), /unique/)
+    const second = await wait(parent, 'two') as { token: string }
+    parent.setStatus('idle')
+    t.collab.confirmWait(parent, second.token)
+    await until(() => !t.collab.mailbox.has(parent.id))
+    const delivered = parent.blocks.filter((b) => b.type === 'user')
+    assert.equal(delivered.length, 1)
+    assert.match(delivered[0].text, /two task/)
+    assert.doesNotMatch(delivered[0].text, /one task/)
+  } finally { await t.cleanup() }
+})
+test('wait never takes a partial batch, including cancellation and timeout, and forbids polling', async () => {
+  const t = setup()
+  try {
+    const p = t.create()
+    await p.start(); p.setStatus('running')
+    t.collab.mailbox.set(p.id, [{ handle: 'one', text: 'ready', id: 'a', run: 1 }])
+    t.collab.pending.push({ asker: p.id, target: p.id, block: 'future', run: 2, handle: 'two' })
+    const wait = (timeout: number, abort = signal()) =>
+      t.collab.call(p, 'session_wait', { handles: ['one', 'two'], timeout }, abort)
+    await assert.rejects(wait(11), /1 to 10/)
+    const ac = new AbortController()
+    const cancelled = wait(1, ac.signal)
+    ac.abort()
+    await assert.rejects(cancelled, /cancelled/)
+    assert.match(String(await wait(1)), /Timed out/)
+    await assert.rejects(wait(1), /Do not poll/)
+    assert.deepEqual(t.collab.mailbox.get(p.id)?.map((m) => m.id), ['a'])
+    p.setStatus('idle'); p.setStatus('running')
+    const result = await t.collab.call(p, 'session_wait', { handles: ['one'] }, signal()) as { text: string }
+    assert.equal(result.text, 'ready')
+  } finally { await t.cleanup() }
+})
+test('a child approval releases a parent wait immediately without consuming a result', async () => {
+  const t = setup()
+  try {
+    const p = t.create(); await p.start(); p.setStatus('running')
+    const child = t.create('echo', t.dir, {}, { handle: 'one', parent: p.id })
+    await child.start(); child.setStatus('running')
+    t.collab.pending.push({ asker: p.id, target: child.id, block: 'future', run: 1, handle: 'one' })
+    const wait = t.collab.call(p, 'session_wait', { handles: ['one'] }, signal())
+    const answer = child.ask({ type: 'approval', choices: ['allow', 'deny'] })
+    assert.match(String(await wait), /needs user input/)
+    assert.equal(t.collab.pending.length, 1)
+    child.answer([...child.asks.keys()][0], { choice: 'deny' })
+    await answer
+  } finally { await t.cleanup() }
+})
+test('a failed cross-daemon mailbox write cannot acknowledge a retried receipt', async () => {
+  const t = setup()
+  try {
+    const p = t.create()
+    const receive = () => t.collab.receive('same', { daemon: 'local', session: p.id }, { text: 'result', handle: 'peer' })
+    const save = t.collab.save
+    t.collab.save = () => { throw new Error('full disk') }
+    assert.throws(receive, /full disk/)
+    assert.equal(t.collab.mailbox.size, 0)
+    t.collab.save = save
+    receive(); receive()
+    assert.equal(t.collab.mailbox.get(p.id)?.length, 1)
+  } finally { await t.cleanup() }
+})
+test('failed submission keeps the durable mailbox and a restart retries using the same user block', async () => {
+  const t = setup()
+  try {
+    const p = t.create(); await p.start()
+    p.backend.send = (_text, _images, block) => {
+      p.addBlock({ type: 'user', id: block!, text: 'echo before failure' })
+      throw new Error('submission failed')
+    }
+    t.collab.receive('stable', { daemon: 'local', session: p.id }, { text: 'work result', handle: 'peer' })
+    await until(() => p.status === 'exited')
+    assert.ok(!t.collab.restartBlockers().some((b) => b.reason === 'mailbox delivery pending'))
+    assert.ok(p.index.has('mail-stable'))
+    t.collab.stop()
+    const restored = new Session({ id: p.id, agent: 'echo', root: t.dir, restored: true, transcript: p.transcript() })
+    const replacement = new Collaboration({ ...t.collab.host, sessions: new Map([[p.id, restored]]) })
+    try {
+      replacement.restore()
+      assert.equal(replacement.mailbox.get(p.id)?.[0].id, 'stable')
+      await until(() => !replacement.mailbox.has(p.id))
+      assert.equal(restored.blocks.filter((b) => b.id === 'mail-stable').length, 1)
+      assert.ok(restored.blocks.some((b) => b.type === 'text' && b.text.includes('work result')))
+    } finally { replacement.stop(); await restored.stop() }
+  } finally { await t.cleanup() }
+})
+test('crash after session publication and before mailbox cleanup never resubmits accepted mail', async () => {
+  const t = setup()
+  try {
+    const p = t.create(); await p.start()
+    const path = join(t.dir, 'emx', 'collab.json')
+    let state: string | undefined, transcript: ReturnType<Session['transcript']> | undefined
+    t.collab.host.persist = async () => {
+      if (state) return
+      transcript = p.transcript()
+      state = readFileSync(path, 'utf8')
+      t.collab.receive('later', { daemon: 'local', session: p.id }, { text: 'next', handle: 'peer' })
+    }
+    t.collab.receive('stable', { daemon: 'local', session: p.id }, { text: 'once', handle: 'peer' })
+    await until(() => !!state && !t.collab.mailbox.has(p.id))
+    assert.ok(p.index.has('mail-later'))
+    assert.deepEqual(transcript?.acceptedMail, ['stable'])
+    t.collab.stop()
+    writeFileSync(path, state!)
+    const restored = new Session({ id: p.id, agent: 'echo', root: t.dir, restored: true, transcript })
+    let submissions = 0
+    restored.backend.send = () => { submissions++ }
+    const replacement = new Collaboration({ ...t.collab.host, sessions: new Map([[p.id, restored]]) })
+    try {
+      replacement.restore()
+      assert.equal(replacement.mailbox.get(p.id)?.[0].id, 'stable')
+      await until(() => !replacement.mailbox.has(p.id))
+      assert.equal(submissions, 0)
+    } finally { replacement.stop(); await restored.stop() }
+  } finally { await t.cleanup() }
+})
+test('sessions pages prioritize caller and active peers, and project scope skips the hub', async () => {
+  const t = setup()
+  try {
+    const p = t.create(); await p.start()
+    const peer = t.create('echo', '/', {}, { handle: 'different' }); await peer.start()
+    let calls = 0
+    t.collab.host.hub = async () => { calls++; return [{ id: '@remote', status: 'running', parent: {} }] }
+    const list = (params: object) => t.collab.call(p, 'sessions', { ...params }, signal()) as Promise<any>
+    const page = await list({ limit: 2 })
+    assert.equal(page.total, 3)
+    assert.deepEqual(page.sessions.map((s: any) => s.id), ['@parent', '@remote'])
+    assert.equal(page.sessions[1].parent, null)
+    assert.equal((await list({ offset: page.nextOffset })).sessions[0].id, '@different')
+    assert.equal((await list({ scope: 'project' })).total, 1)
+    assert.equal(calls, 2)
+    await assert.rejects(list({ limit: 101 }), /Invalid/)
   } finally { await t.cleanup() }
 })
 test('MCP dispatch serves daemon collaboration even without editor tools and cascades parent stop', async () => {

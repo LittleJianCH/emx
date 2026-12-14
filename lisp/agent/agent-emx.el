@@ -389,8 +389,11 @@ Daemon events keep their distinct false value; only tool arguments use nil."
                      row (plist-put row :daemon route)
                      row (plist-put row :place
                                     (or (agent-emx--connection-place connection) "local")))
-               (when-let* ((parent (plist-get row :parent)))
-                 (setq row (plist-put row :parent (concat parent "#" route))))
+               ;; The RPC decoder maps null to nil, but the editor writer
+               ;; encodes nil as an empty JSON object.  Restore wire null.
+               (let ((parent (plist-get row :parent)))
+                 (setq row (plist-put row :parent
+                                      (if (stringp parent) (concat parent "#" route) :null))))
                (setq row (plist-put row :children
                                     (vconcat (mapcar (lambda (child) (concat child "#" route))
                                                     (append (plist-get row :children) nil)))))

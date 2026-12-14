@@ -7,6 +7,7 @@ import { ClaudeBackend } from './claude.ts'
 import { CodexBackend } from './codex.ts'
 import { PiBackend } from './pi.ts'
 import { AgyBackend } from './agy.ts'
+import type { BackendKind } from './capabilities.ts'
 import type { SessionEvent } from '../daemon/protocol.ts'
 
 export type NewAsk = Ask extends infer A ? A extends Ask ? Omit<A, 'id'> : never : never
@@ -68,7 +69,7 @@ export const backends: Record<string, (host: SessionHost) => Backend> = {
   codex: (host) => new CodexBackend(host),
   pi: (host) => new PiBackend(host),
   agy: (host) => new AgyBackend(host),
-}
+} satisfies Record<BackendKind, (host: SessionHost) => Backend>
 
 /** Read backend-neutral editor skill context. */
 export function sessionSkills(host: SessionHost): import('../daemon/protocol.ts').SkillsContext | undefined {

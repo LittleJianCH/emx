@@ -33,9 +33,10 @@ export function profileTools(config: Config, session: Pick<Session, 'info'>, sou
   return delegationTools({ tools, readOnly: source.readOnly.filter((name) => tools.some((tool) => tool.name === name)) })
 }
 
-/** Rating is available exactly when a caller can start a run. */
+/** A caller must be able to start children before rating or waiting for them. */
 export function delegationTools(source: EditorTools): EditorTools {
   if (source.tools.some((tool) => tool.name === 'session_start')) return source
-  return { tools: source.tools.filter((tool) => tool.name !== 'session_rate'),
-    readOnly: source.readOnly.filter((name) => name !== 'session_rate') }
+  const keep = (name: string) => name !== 'session_rate' && name !== 'session_wait'
+  return { tools: source.tools.filter((tool) => keep(tool.name)),
+    readOnly: source.readOnly.filter(keep) }
 }

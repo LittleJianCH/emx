@@ -2,8 +2,26 @@
 // Deterministic Pi RPC peer: no Pi import, real history, credentials or network.
 import { appendFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
+import { pathToFileURL } from 'node:url'
 const argv = process.argv.slice(2)
 const arg = (name) => argv[argv.indexOf(name) + 1]
+// Load the shipped bridge; mock only Pi's UI transport and registrations.
+let toolCallHandler, selectReply
+const { default: extension } = await import(pathToFileURL(arg('-e')).href)
+extension({ registerMcpServer() {}, on(event, handler) {
+  if (event === 'tool_call') toolCallHandler = handler
+} })
+// Frozen pre-revise bridge behavior, for a running Pi process whose extension
+// has not yet been upgraded when the daemon starts sending revise denials.
+const legacyToolCallHandler = async (event, ctx) => {
+  const choice = await ctx.ui.select('emx-approval ' + JSON.stringify({
+    tool: event.toolName, id: event.toolCallId, input: event.input,
+  }), ['allow', 'always', 'deny', 'deny-plan'])
+  if (choice === 'allow' || choice === 'always') return
+  return { block: true, reason: choice === 'deny-plan'
+    ? 'You are in plan mode. Do not modify anything. Only read and propose a plan.'
+    : 'The user declined this tool call.' }
+}
 const log = (direction, value) => {
   if (process.env.EMX_PI_LOG) appendFileSync(process.env.EMX_PI_LOG, JSON.stringify({
     direction, ...value, argv, cwd: process.cwd(), socket: process.env.EMX_DAEMON_SOCKET,
@@ -81,14 +99,10 @@ const finish = (text = '最终回复\u2028保留\u2029字符', aborted = false) 
 function receive(m) {
   log('in', m)
   if (m.type === 'extension_ui_response') {
-    const call = waiting
-    waiting = undefined
-    if (!call) return
-    write({ type: 'tool_execution_update', toolCallId: call.id, toolName: call.tool,
-      partialResult: { content: [{ type: 'text', text: 'partial output' }] } })
-    write({ type: 'tool_execution_end', toolCallId: call.id, toolName: call.tool,
-      isError: !['allow', 'always'].includes(m.value), result: { content: [{ type: 'text', text: m.value ?? 'cancelled' }] } })
-    finish(m.value ?? 'cancelled'); return
+    const reply = selectReply
+    selectReply = undefined
+    reply?.(m.cancelled ? undefined : m.value)
+    return
   }
   switch (m.type) {
     case 'get_state': response(m, { sessionId, model, thinkingLevel, isStreaming, pendingMessageCount: 0 }); break
@@ -128,8 +142,24 @@ function receive(m) {
         write({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_end', contentIndex: 0, toolCall } })
         write({ type: 'message_end', message: { role: 'assistant', content: [toolCall] } })
         write({ type: 'tool_execution_start', toolCallId: waiting.id, toolName: call.tool, args: call.input ?? {} })
-        write({ type: 'extension_ui_request', id: `approval-${turn}`, method: 'select',
-          title: 'emx-approval ' + JSON.stringify(waiting), options: ['allow', 'always', 'deny', 'deny-plan'] })
+        const pendingCall = waiting
+        let selected
+        const handler = call.legacyExtension ? legacyToolCallHandler : toolCallHandler
+        void handler({ toolName: call.tool, toolCallId: waiting.id, input: call.input ?? {} }, {
+          ui: { select: (title, options) => new Promise((resolve) => {
+            selectReply = (value) => { selected = value; resolve(value) }
+            write({ type: 'extension_ui_request', id: `approval-${turn}`, method: 'select', title, options })
+          }) },
+        }).then((decision) => {
+          if (waiting !== pendingCall) return
+          waiting = undefined
+          log('tool-decision', { decision, executed: !decision?.block })
+          write({ type: 'tool_execution_update', toolCallId: pendingCall.id, toolName: pendingCall.tool,
+            partialResult: { content: [{ type: 'text', text: 'partial output' }] } })
+          write({ type: 'tool_execution_end', toolCallId: pendingCall.id, toolName: pendingCall.tool,
+            isError: !!decision?.block, result: { content: [{ type: 'text', text: decision?.reason ?? selected ?? 'cancelled' }] } })
+          finish(selected ?? 'cancelled')
+        })
       } else finish()
       break
     }

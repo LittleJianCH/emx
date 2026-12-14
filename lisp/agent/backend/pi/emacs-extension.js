@@ -25,6 +25,10 @@ module.exports = function (pi) {
       tool: event.toolName, id: event.toolCallId, input: event.input,
     }), ['allow', 'always', 'deny', 'deny-plan'])
     if (choice === 'allow' || choice === 'always') return
+    if (typeof choice === 'string' && choice.startsWith('deny-revise:')) {
+      const reason = choice.slice('deny-revise:'.length)
+      if (reason.trim()) return { block: true, reason }
+    }
     return { block: true, reason: choice === 'deny-plan'
       ? 'You are in plan mode. Do not modify anything. Only read and propose a plan.'
       : 'The user declined this tool call.' }

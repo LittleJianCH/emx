@@ -5,15 +5,16 @@ import type { AgentConfig } from '../config.ts'
 import { allowedModel } from './pi.ts'
 import { allowedModel as allowedCodexModel } from './codex.ts'
 import { parseCapabilities as parseAgyCapabilities } from './agy.ts'
+import { backendCapabilities } from './capabilities.ts'
 
 export interface ModelChoice { id: string, label?: string }
 
-/** Query only capabilities; never create a thread or send a model prompt. */
+/** Query capabilities without sending a model prompt. ACP needs a temporary session. */
 export async function agentModels(agent: string, config: AgentConfig, root: string, env: NodeJS.ProcessEnv = process.env): Promise<ModelChoice[]> {
-  const kind = config.backend ?? agent
-  if (kind === 'claude') return ['default', 'sonnet', 'opus', 'haiku'].map((id) => ({ id }))
-  if (!['codex', 'pi', 'agy'].includes(kind)) return []
-  const pi = kind === 'pi', agy = kind === 'agy'
+  const { catalog } = backendCapabilities(config.backend ?? agent)
+  if (catalog === 'static') return ['default', 'sonnet', 'opus', 'haiku'].map((id) => ({ id }))
+  if (catalog === 'none') return []
+  const pi = catalog === 'rpc', agy = catalog === 'acp'
   const args = pi ? ['--mode', 'rpc', '--no-session', '--no-extensions', '--no-skills'] : agy ? ['acp'] : ['app-server']
   const child = spawn(env[`EMX_${agent.toUpperCase()}_EXECUTABLE`] ?? config.executable,
     [...args, ...config.extraArgs ?? []], { cwd: root, env, stdio: 'pipe' })

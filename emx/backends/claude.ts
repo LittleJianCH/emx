@@ -706,7 +706,8 @@ export class ClaudeBackend implements Backend {
       response = answer.choice === 'allow' || answer.choice === 'always'
         ? { behavior: 'allow', updatedInput: request.input,
           ...(answer.choice === 'always' ? { updatedPermissions: request.permission_suggestions } : {}) }
-        : { behavior: 'deny', message: 'The user declined this operation.' }
+        : { behavior: 'deny', message: answer.choice === 'deny' && answer.revise?.trim()
+          ? answer.revise : 'The user declined this operation.' }
     }
     if (response.behavior === 'deny') this.#declined.add(request.tool_use_id)
     if (this.#process === child) {
@@ -714,7 +715,10 @@ export class ClaudeBackend implements Backend {
       // captured values; the parsed input above is for display and new answers.
       const fields = Object.entries(response).filter(([, value]) => value !== undefined).map(([key, value]) => {
         const raw = key === 'updatedInput' ? rawInput : key === 'updatedPermissions' ? rawPermissions : undefined
-        return JSON.stringify(key) + ':' + (raw ?? JSON.stringify(value))
+        // Claude's readline transport also splits on Unicode line separators.
+        // Escape generated strings while preserving captured JSON byte for byte.
+        return JSON.stringify(key) + ':' + (raw ?? JSON.stringify(value)
+          .replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029'))
       }).join(',')
       this.#process?.stdin.write('{"type":"control_response","response":{"subtype":"success","request_id":'
         + JSON.stringify(id) + ',"response":{' + fields + '}}}\n')

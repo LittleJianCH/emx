@@ -6,9 +6,9 @@ child does that one task and its final reply comes back through a mailbox. The
 CLIs' own subagent mechanisms are turned off. The motivating case: Claude Opus
 directs while DeepSeek flash, through dsh, writes the code.
 
-Code: `lisp/agent/agent-collab.el` (tools, profiles, mailbox),
-`lisp/agent/agent-session.el` (parent/child links, closing), the backends under
-`lisp/agent/backend/`.
+The daemon owns tools, profiles and the mailbox in `emx/daemon/collab.ts`.
+`lisp/agent/agent-collab.el` and `lisp/agent/agent-session.el` show
+parent/child links and approvals. Protocol adapters live in `emx/backends/`.
 
 ## How other harnesses do it
 
@@ -104,11 +104,12 @@ between, newest first, noting what was left out.
 
 | Method | Does | Who |
 | --- | --- | --- |
-| `sessions` | lists open sessions with parent and children | anyone |
+| `sessions` | lists open sessions, 20 by default, up to 100. Pass `nextOffset` as `offset` for more or use `scope: "project"` for this host and root | anyone |
 | `session_read` | latest turns of a session, paged | anyone |
 | `session_ask` | asks an idle session; the reply goes to the mailbox | between sessions the user opened |
 | `session_start` | starts a child: `profile`, `context`, `prompt`, `handle`, `title` | profiles with delegation capability |
 | `session_stop` | stops and closes a child | its parent |
+| `session_wait` | waits briefly for all named children and consumes their results together | delegating profiles, direct children only |
 | `session_rate` | scores a run: `run`, `score` (integer 0-10) | where `session_start` is visible; only the run's parent |
 
 ### Profiles
@@ -438,7 +439,9 @@ role display tier; profiles themselves remain in `emx/config.json`.
    Depth, concurrency, candidate and collaboration checks remain enforced.
 4. A handoff is fixed per turn: children started in the same turn get the same
    text, the task last.
-5. A child's mode never exceeds its parent's: plan < ask < edits < auto < full.
+5. A child's mode is bounded at delegation and on subsequent changes.
+   `plan < ask < edits < auto = guardian < full`. Pairing `auto` and
+   `guardian` retains Guardian. The shared rule lives in `emx/daemon/modes.ts`.
 6. Messages from other sessions carry an `:origin`: shown as `@sender` in the
    agent's color, never as the user, and they neither title nor name the
    session. Notes meant for the receiving agent (who sent it, that Emacs
@@ -471,12 +474,15 @@ another child already is.
 
 `session_start` returns once the child is started, and its final reply reaches
 the parent through the mailbox; `session_ask` does the same between the user's
-sessions. Neither waits for the reply. Both once took a `wait`, from before
-there was a mailbox, but a call that waits holds up the caller's whole turn:
-the user's messages queue behind it, and an agent that waited twenty minutes
-for a review left the user unanswered. An agent that needs the reply before
-going on ends its turn; the reply starts the next one. Only a confirmation the
-user has to give is waited for (`collab.confirmTimeout`).
+sessions. Both return without waiting for results. The parent can work on
+other tasks or end the turn and let the replies start the next one.
+
+When a direct child is nearly done, the parent can call
+`session_wait {handles: ["@reader"], timeout: 5}` during its turn.
+The timeout defaults to 5 seconds and accepts 1 to 10. Success consumes
+all requested results together. A timeout, cancellation or child approval
+leaves the results for automatic delivery. After a timeout or approval,
+end the turn. Repeated waits are blocked until the next turn.
 
 The mailbox and pending deliveries persist in the daemon. When a target
 finishes, its clipped reply goes to the asker's mailbox. When the asker is

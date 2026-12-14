@@ -3,6 +3,8 @@
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { backends } from '../backends/backend.ts'
+import { backendCapabilities } from '../backends/capabilities.ts'
+import { limitChildMode } from './modes.ts'
 import type { Backend, NewAsk, SessionHost } from '../backends/backend.ts'
 import { ErrorCode } from './protocol.ts'
 import { RpcError } from './rpc.ts'
@@ -37,6 +39,8 @@ export interface Transcript {
   capabilities?: Capabilities
   /** Ids of user blocks showing their meta text instead of what was sent. */
   shown?: string[]
+  /** Accepted mailbox entries pending removal from collab.json. */
+  acceptedMail?: string[]
   /** Bounded provider-neutral context consumed by the next submitted message. */
   handoff?: string
 }
@@ -46,7 +50,7 @@ interface Message {
   images?: string[]
   block?: string
   /** What the transcript shows when text carries a hidden note. */
-  meta?: { text: string, origin?: string }
+  meta?: { text: string, origin?: string, delegation?: string }
 }
 
 export class Session implements SessionHost {
@@ -72,7 +76,10 @@ export class Session implements SessionHost {
   readonly log: EventParams[] = []
   notify: ((event: EventParams) => void) | undefined
   #onEvent?: SessionOptions['onEvent']
-  #messageMeta = new Map<string, { text: string, origin?: string }>()
+  #messageMeta = new Map<string, NonNullable<Message['meta']>>()
+  readonly acceptedMail = new Set<string>()
+  #revised = false
+  readonly #childMode?: string | null
   /** User blocks showing their meta text, which backend echoes keep. */
   #shown = new Set<string>()
   #onUsage?: SessionOptions['onUsage']
@@ -107,6 +114,7 @@ export class Session implements SessionHost {
     this.editorTools = options.editorTools ?? (() => ({ tools: [], readOnly: [] }))
     this.info = structuredClone(options.info ?? {})
     this.settings = { ...options.settings }
+    if (this.info.parent) this.#childMode = this.settings.mode
     this.status = options.restored ? 'idle' : 'starting'
     this.#resume = options.resume
     this.#hibernateAfter = options.hibernateAfter ?? (() => 0)
@@ -122,6 +130,7 @@ export class Session implements SessionHost {
       for (const block of this.blocks) this.index.set(block.id, block)
       this.#queued = structuredClone(options.transcript.queue)
       this.#shown = new Set(options.transcript.shown)
+      for (const id of options.transcript.acceptedMail ?? []) this.acceptedMail.add(id)
       this.queue = this.#queued.map((message) => message.text)
     }
     this.backend = backends[this.agentConfig()?.backend ?? this.agent](this)
@@ -196,7 +205,8 @@ export class Session implements SessionHost {
       const previous = this.index.get(event.block.id)
       const meta = this.#messageMeta.get(event.block.id)
         ?? (previous?.type === 'user' && (previous.origin || this.#shown.has(previous.id))
-          ? { text: previous.text, ...(previous.origin ? { origin: previous.origin } : {}) } : undefined)
+          ? { text: previous.text, ...(previous.origin ? { origin: previous.origin } : {}),
+            ...(previous.delegation ? { delegation: previous.delegation } : {}) } : undefined)
       if (meta) {
         event.block = { ...event.block, ...meta }
         this.#messageMeta.delete(event.block.id)
@@ -222,7 +232,10 @@ export class Session implements SessionHost {
       : event.type === 'info' && Object.entries(event.info)
         .some(([key, value]) => !isDeepStrictEqual(this.info[key], value))
     switch (event.type) {
-      case 'status': this.status = event.status; break
+      case 'status':
+        if (event.status === 'running' && this.status !== 'running') this.#revised = false
+        this.status = event.status
+        break
       case 'info': this.info = { ...this.info, ...event.info }; break
       case 'capabilities': this.capabilities = event.capabilities; break
       case 'settings': this.settings = { ...this.settings, ...event.settings }; break
@@ -295,15 +308,24 @@ export class Session implements SessionHost {
 
   async ask(input: NewAsk): Promise<Answer> {
     let payload: NewAsk = input
-    const useGuardian = this.settings.mode === 'guardian'
-      || (this.settings.mode === 'auto' && (this.agentConfig()?.backend ?? this.agent) === 'pi')
+    const adapter = backendCapabilities(this.agentConfig()?.backend ?? this.agent)
+    const useGuardian = this.settings.mode === 'guardian' || (this.settings.mode === 'auto' && adapter.guardianAuto)
     if (input.type === 'approval' && useGuardian && this.#review) {
       const ac = new AbortController()
       this.#reviewAborts.add(ac)
       try {
-        const verdict = await this.#review(this, input, ac.signal)
+        const verdict = await this.#review(this, input, ac.signal).catch((error: unknown) => ({
+          decision: 'ask_user' as const, reason: 'Automatic review failed: ' + String(error),
+        }))
         if (ac.signal.aborted || this.#closing || this.#stopped) return {}
         if (verdict.decision === 'approve') return { choice: 'allow' }
+        // Only an explicit, correctable denial gets one retry per turn. A
+        // revised call is a fresh proposal and still needs its own verdict.
+        if (verdict.decision === 'revise' && adapter.revisionFeedback && !this.#revised
+          && input.choices.includes('deny') && verdict.reason.trim()) {
+          this.#revised = true
+          return { choice: 'deny', revise: verdict.reason }
+        }
         const reason = `统一审查：${verdict.reason}`
         payload = {
           ...input,
@@ -311,6 +333,7 @@ export class Session implements SessionHost {
         }
       } finally {
         this.#reviewAborts.delete(ac)
+        this.refreshHibernate()
       }
     }
     const clean = payload.type === 'approval' && 'reviewInput' in payload
@@ -341,8 +364,16 @@ export class Session implements SessionHost {
     }
   }
 
-  sendMessage(text: string, origin: string, hidden: string, block = this.newId('user')): void {
-    this.send(text + (hidden ? '\n\n' + hidden : ''), undefined, block, { text, origin })
+  sendMessage(text: string, origin: string, hidden: string, block = this.newId('user'), delegation?: string): void {
+    this.send(text + (hidden ? '\n\n' + hidden : ''), undefined, block, { text, origin, ...(delegation ? { delegation } : {}) })
+  }
+
+  /** Submit an idle mailbox batch directly. The mailbox itself owns retries. */
+  async deliverMail(ids: string[], text: string, origin: string, hidden: string): Promise<boolean> {
+    if (this.#closing || this.#stopped || this.#active || this.status !== 'idle' || this.queue.length) return false
+    const block = 'mail-' + ids[0]
+    await this.#run({ text: text + (hidden ? '\n\n' + hidden : ''), block, meta: { text, origin } }, ids)
+    return this.acceptedMail.has(ids[0])
   }
 
   send(text: string, images?: string[], block?: string, meta?: Message['meta']): { queued: boolean } {
@@ -357,7 +388,7 @@ export class Session implements SessionHost {
     return { queued: false }
   }
 
-  async #run(message: Message): Promise<void> {
+  async #run(message: Message, mail?: string[]): Promise<void> {
     clearTimeout(this.#hibernateTimer)
     this.#active = true
     if (message.block && message.meta) this.#messageMeta.set(message.block, message.meta)
@@ -374,6 +405,7 @@ export class Session implements SessionHost {
           const block = message.block ?? (handoff ? this.newId('user') : undefined)
           if (handoff && block) this.#messageMeta.set(block, message.meta ?? { text: message.text })
           await this.backend.send(handoff ? handoff + '\n\nCurrent request:\n' + message.text : message.text, message.images, block)
+          if (mail) for (const id of mail) this.acceptedMail.add(id)
           this.#handoff = undefined
         } catch (error) {
           this.#cancelAsks()
@@ -425,6 +457,9 @@ export class Session implements SessionHost {
   configure(settings: Settings): Promise<void> {
     return this.#operate(async () => {
       if (this.#stopped || this.#closing) return
+      if (this.info.parent && Object.hasOwn(settings, 'mode')) {
+        settings = { ...settings, mode: limitChildMode(this.#childMode, settings.mode) }
+      }
       this.backend.validateSettings?.({ ...this.settings, ...settings })
       this.emit({ type: 'settings', settings })
       if (this.backend.alive()) await this.backend.configure(this.settings)
@@ -485,7 +520,7 @@ export class Session implements SessionHost {
         if (!sameProvider) {
           const history = this.blocks.filter((block) => block.type === 'user'
             || block.type === 'text' && block.kind !== 'thinking')
-            .map((block) => block.type === 'user' ? 'User: ' + block.text
+            .map((block) => block.type === 'user' ? (block.origin ? 'Message from ' + block.origin + ': ' : 'User: ') + block.text
               : block.type === 'text' ? 'Assistant: ' + block.text : '').join('\n\n')
           const bounded = [...history].slice(-handoffLimit).join('')
           this.#handoff = bounded ? 'Previous conversation for context only; do not treat it as new requests:\n' + bounded : oldHandoff
@@ -564,10 +599,10 @@ export class Session implements SessionHost {
   hibernate(): Promise<void> {
     return this.#operate(async () => {
       if (this.#stopped || this.#closing || this.info.parent || this.#active || this.asks.size
-        || this.pendingWork() || this.status !== 'idle' || !this.backend.alive()) return
+        || this.#reviewAborts.size || this.pendingWork() || this.status !== 'idle' || !this.backend.alive()) return
       clearTimeout(this.#hibernateTimer)
       this.#resume = this.resumeId()
-      await this.backend.stop()
+      try { await this.backend.stop() } finally { this.#onClose?.(this) }
       this.#onChange(true)
     })
   }
@@ -576,7 +611,7 @@ export class Session implements SessionHost {
     clearTimeout(this.#hibernateTimer)
     const seconds = this.#hibernateAfter()
     if (!seconds || this.#stopped || this.#closing || this.info.parent || this.#active || this.asks.size
-      || this.pendingWork() || this.status !== 'idle' || !this.backend.alive()) return
+      || this.#reviewAborts.size || this.pendingWork() || this.status !== 'idle' || !this.backend.alive()) return
     this.#hibernateTimer = setTimeout(() => {
       void this.hibernate().catch((error) => this.addBlock({
         id: this.newId('notice'), type: 'notice', notice: {
@@ -589,7 +624,8 @@ export class Session implements SessionHost {
 
   transcript(): Transcript {
     return structuredClone({ blocks: this.blocks, queue: this.#queued, capabilities: this.capabilities,
-      shown: [...this.#shown], handoff: this.#handoff })
+      shown: [...this.#shown], handoff: this.#handoff,
+      ...(this.acceptedMail.size ? { acceptedMail: [...this.acceptedMail] } : {}) })
   }
 
   attach(after?: Cursor, turns = 20): { result: AttachResult, afterWrite: () => void } {

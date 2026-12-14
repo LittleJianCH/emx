@@ -8,7 +8,8 @@ export async function serve(instructions: string | ((tools: string[]) => string)
   const session = process.env.EMX_SESSION
   if (!socket || !session) throw new Error('Daemon MCP requires EMX_DAEMON_SOCKET and EMX_SESSION')
   const connection = new Connection(createConnection(socket))
-  const send = (message: object) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n')
+  const send = (message: object, done?: (error?: Error | null) => void) =>
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n', done)
   const running = new Map<unknown, AbortController>()
   connection.onNotification = (method) => {
     if (method === 'mcp/tools_changed') send({ method: 'notifications/tools/list_changed' })
@@ -34,6 +35,7 @@ export async function serve(instructions: string | ((tools: string[]) => string)
     }
     const { id, method, params = {} } = message
     const controller = new AbortController()
+    let waitToken: string | undefined
     if (method === 'tools/call') running.set(id, controller)
     active++
     void (async () => {
@@ -48,13 +50,24 @@ export async function serve(instructions: string | ((tools: string[]) => string)
         case 'tools/call':
           try {
             const result = await connection.request('mcp/call', { name: params.name, arguments: params.arguments ?? {} }, controller.signal)
+            if (params.name === 'session_wait' && result && typeof result === 'object' && 'token' in result
+              && typeof result.token === 'string' && 'text' in result && typeof result.text === 'string') {
+              waitToken = result.token
+              return { content: [{ type: 'text', text: result.text }] }
+            }
             return { content: [{ type: 'text', text: typeof result === 'string' ? result : JSON.stringify(result, null, 2) }] }
           } catch (error) {
             return { content: [{ type: 'text', text: (error as Error).message }], isError: true }
           }
         default: throw Object.assign(new Error(`Method not found: ${method}`), { code: -32601 })
       }
-    })().then((result) => send({ id, result }), (error) => send({ id,
+    })().then((result) => {
+      if (!waitToken) { send({ id, result }); return }
+      return new Promise<void>((resolve) => send({ id, result }, (error) => {
+        if (!error && !controller.signal.aborted) connection.notify('mcp/waitDelivered', { token: waitToken })
+        resolve()
+      }))
+    }, (error) => send({ id,
       error: { code: error.code ?? -32603, message: error.message } }))
       .finally(() => { running.delete(id); active--; close() })
   })

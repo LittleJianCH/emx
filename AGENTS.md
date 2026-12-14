@@ -157,9 +157,14 @@ isolated checkout without site/ or custom.el, to exclude private startup code.
 - `emx/daemon/guardian.ts` — unified approval reviewer for `guardian` mode
   across all backends (and Pi's `auto` mode), backed by a configurable warm
   harness worker (`reviewer` in `emx/config.json`, editable in `C-c a p`).
-  Extracts reasoning-blind evidence from `Session.blocks`, applies hard
-  convention blocks, and fails closed to user approval with the reviewer's
-  reason.
+  Evidence distinguishes human instructions, scoped delegations and reports.
+  Preserve the structured origin and task across echoes and restores. Only
+  Claude and Pi can return one corrective denial per turn. Ambiguity,
+  missing authority and service failures go to the user. Hibernation
+  releases the session's reviewer worker.
+- `emx/daemon/modes.ts` owns child permission bounds. `auto` and
+  `guardian` share an execution level and preserve Guardian when paired.
+  `emx/backends/capabilities.ts` describes each resolved protocol kind.
 - `emx/backends/agy.ts` — Antigravity CLI (`agy acp`) over ACP JSON-RPC 2.0
   stdio: live model, thinking level (`thought_level`), and mode configuration,
   Emacs MCP injection, audited read-only MCP auto-approval, image attachments,
@@ -208,8 +213,10 @@ isolated checkout without site/ or custom.el, to exclude private startup code.
 - `agent-collab.el` — editor-only collaboration: enrich user mentions from
   cached daemon wording and link child progress in the parent's tool block.
   `agent-emx` recovers daemon views, routes cross-daemon calls and answers; `agent-session` mirrors
-  child asks in the parent's footer. `emx/daemon/collab.ts` owns all six
-  `session_*` tools, handles, profiles, forks, children and persisted mailboxes.
+  child asks in the parent's footer. `emx/daemon/collab.ts` owns `sessions`,
+  the six `session_*` tools, handles, profiles, forks, children and persisted
+  mailboxes. `session_wait` can consume direct child results and requires
+  delegation rights. Keep it out of the read-only set.
   Policy is in `emx/config.json` plus `var/emx/config.json`, with no Lisp
   defcustom fallbacks. `agent-emx-config.el` caches display titles, executable
   names and input wording only. See `doc/subagents.md`.

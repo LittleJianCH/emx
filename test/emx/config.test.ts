@@ -15,6 +15,16 @@ test('config merges objects deeply and replaces arrays, scalars and null', () =>
     { a: { b: 1, c: [] }, d: null })
   assert.throws(() => merge({}, JSON.parse('{"__proto__": {"polluted": true}}')), /Invalid config key/)
 })
+test('a six-tool overlay remains valid while the new wait definition is validated when present', () => {
+  const c = defaults()
+  const wait = c.collab.tools.find((tool: { name: string }) => tool.name === 'session_wait')
+  wait.inputSchema = null
+  assert.throws(() => validate(c), /collab.tools.session_wait/)
+  c.collab.tools.splice(c.collab.tools.indexOf(wait), 1)
+  assert.equal(validate(c).collab.tools.length, 6)
+  c.collab.tools.pop()
+  assert.throws(() => validate(c), /collab.tools/)
+})
 test('config validates defaults and rejects malformed policy with a field path', () => {
   assert.equal(validate(defaults()).collab.maxActive, 4)
   for (const patch of [{ collab: { maxActive: -1 } }, { collab: { confirm: 'yes' } },
