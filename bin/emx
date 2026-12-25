@@ -17,6 +17,46 @@ const EMX_DIR = path.join(CONFIG_DIR, 'emx');
 const DIST = path.join(EMX_DIR, 'dist');
 const BUILD_LOCK = path.join(EMX_DIR, '.dist-lock');
 
+const SOURCE = path.join(EMX_DIR, 'daemon/main.ts');
+const COMPILER = path.join(EMX_DIR, 'node_modules/.bin/tsc');
+const INSTALL_STAMP = path.join(EMX_DIR, 'node_modules/.emx-install');
+
+function dependencyStamp() {
+  const hash = createHash('sha256').update(`${process.platform}-${process.arch}`);
+  for (const name of ['package.json', 'package-lock.json']) hash.update(fs.readFileSync(path.join(EMX_DIR, name)));
+  return hash.digest('hex');
+}
+
+function dependenciesCurrent() {
+  try {
+    fs.accessSync(COMPILER, fs.constants.X_OK);
+    if (fs.existsSync(INSTALL_STAMP)) return fs.readFileSync(INSTALL_STAMP, 'utf8') === dependencyStamp();
+    // Recognize existing checkouts where the user ran npm ci directly. npm's
+    // hidden lock lists only the optional packages installed on this platform.
+    const packages = (name) => JSON.parse(fs.readFileSync(path.join(EMX_DIR, name), 'utf8')).packages;
+    const installed = packages('node_modules/.package-lock.json');
+    const locked = packages('package-lock.json');
+    return Object.entries(locked).every(([name, pkg]) => {
+      if (!name) return true;
+      if (pkg.optional && (pkg.os && !pkg.os.includes(process.platform) || pkg.cpu && !pkg.cpu.includes(process.arch))) return true;
+      return installed[name]?.version === pkg.version && installed[name]?.integrity === pkg.integrity &&
+        fs.existsSync(path.join(EMX_DIR, name, 'package.json'));
+    });
+  } catch { return false; }
+}
+
+// Run only under the build lock and only with explicit permission.
+function installDependencies() {
+  const stamp = dependencyStamp();
+  const result = spawnSync('npm', ['ci', '--include=dev', '--include=optional', '--no-audit', '--no-fund'],
+    { cwd: EMX_DIR, stdio: ['ignore', 'inherit', 'inherit'] });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error(`npm ci failed (${result.status ?? result.signal})`);
+  if (stamp !== dependencyStamp()) throw new Error('Dependencies changed during npm ci; retry the build');
+  fs.accessSync(COMPILER, fs.constants.X_OK);
+  fs.writeFileSync(INSTALL_STAMP, stamp);
+}
+
 function sourceStamp() {
   const hash = createHash('sha256');
   const add = (file) => {
@@ -40,8 +80,12 @@ function sourceStamp() {
   return hash.digest('hex');
 }
 
+function runtimePresent(dir) {
+  return ['cli/main.js', 'daemon/main.js', 'config.json', 'package.json'].every((file) => fs.existsSync(path.join(dir, file)));
+}
+
 function built(stamp) {
-  try { return fs.readFileSync(path.join(DIST, '.build-stamp'), 'utf8') === stamp; }
+  try { return runtimePresent(DIST) && fs.readFileSync(path.join(DIST, '.build-stamp'), 'utf8') === stamp; }
   catch { return false; }
 }
 
@@ -119,23 +163,27 @@ function pruneBuilds(current) {
   }
 }
 
-async function ensureBuild() {
-  if (!fs.existsSync(path.join(EMX_DIR, 'daemon/main.ts'))) return DIST;
+async function ensureBuild({ install = false, force = false } = {}) {
+  if (!fs.existsSync(SOURCE)) {
+    if (!runtimePresent(DIST)) throw new Error('Missing EMX runtime and sources');
+    if (force) throw new Error('Cannot rebuild a source-free runtime');
+    return DIST;
+  }
   const release = await buildLock();
   try {
     for (;;) {
       const stamp = sourceStamp();
-      if (built(stamp)) {
+      if (install && !dependenciesCurrent()) installDependencies();
+      if (!force && built(stamp)) {
         const runtime = pinBuild(fs.realpathSync(DIST));
         pruneBuilds(runtime);
         return runtime;
       }
+      if (!dependenciesCurrent()) throw new Error('Install build tools first: bin/emx build --install');
       const temp = fs.mkdtempSync(path.join(EMX_DIR, '.dist-stage-'));
       const link = temp + '.link';
       try {
-        const compiler = path.join(EMX_DIR, 'node_modules/.bin/tsc');
-        if (!fs.existsSync(compiler)) throw new Error('Install build tools first: npm install --prefix emx');
-        const result = spawnSync(compiler, ['-p', path.join(EMX_DIR, 'tsconfig.build.json'), '--outDir', temp],
+        const result = spawnSync(COMPILER, ['-p', path.join(EMX_DIR, 'tsconfig.build.json'), '--outDir', temp],
           { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
         if (result.stdout) process.stderr.write(result.stdout);
         if (result.stderr) process.stderr.write(result.stderr);
@@ -143,6 +191,7 @@ async function ensureBuild() {
         if (result.status !== 0) throw new Error(`emx build failed (${result.status ?? result.signal})`);
         fs.copyFileSync(path.join(EMX_DIR, 'config.json'), path.join(temp, 'config.json'));
         fs.writeFileSync(path.join(temp, 'package.json'), '{"type":"module"}\n');
+        if (!runtimePresent(temp)) throw new Error('Incomplete EMX compiler output');
         // Edits during compilation must not bless a mixed generation as current.
         if (sourceStamp() !== stamp) continue;
         fs.writeFileSync(path.join(temp, '.build-stamp'), stamp);
@@ -168,10 +217,30 @@ async function ensureBuild() {
 
 module.exports = { ensureBuild };
 
-if (require.main === module) ensureBuild()
-  .then((runtime) => import(pathToFileURL(path.join(runtime, 'cli/main.js')).href))
-  .then((cli) => cli.main(process.argv.slice(2)))
-  .catch((err) => {
-    console.error(`emx: ${err.message}`);
-    process.exit(1);
-  });
+async function main(args) {
+  // Bootstrap commands must work before the compiled CLI exists.
+  if (args[0] === 'doctor') {
+    if (args.length !== 2 || args[1] !== '--json') throw new Error('Usage: emx doctor --json');
+    const source = fs.existsSync(SOURCE);
+    console.log(JSON.stringify({
+      built: source ? built(sourceStamp()) : runtimePresent(DIST),
+      dependencies: source && dependenciesCurrent(),
+    }));
+    return;
+  }
+  if (args[0] === 'build') {
+    if (args.slice(1).some((arg) => arg !== '--install' && arg !== '--force')) {
+      throw new Error('Usage: emx build [--install] [--force]');
+    }
+    await ensureBuild({ install: args.includes('--install'), force: args.includes('--force') });
+    return;
+  }
+  const runtime = await ensureBuild();
+  const cli = await import(pathToFileURL(path.join(runtime, 'cli/main.js')).href);
+  return cli.main(args);
+}
+
+if (require.main === module) main(process.argv.slice(2)).catch((err) => {
+  console.error(`emx: ${err.message}`);
+  process.exit(1);
+});

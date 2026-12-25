@@ -1,10 +1,11 @@
 ;;; agent-emx-remote.el --- Host daemons over tramp-rpc -*- lexical-binding: t; -*-
 
 ;;; Commentary:
-;; Loaded by agent-emx after its connection type is defined.
+;; Loaded after the daemon client defines its connection type.
 ;; Every remote session runs under its host daemon.
 
 ;;; Code:
+(require 'agent-emx)
 (require 'agent-remote)
 
 (defvar agent-emx-remote--manifest nil "Cached runtime files and code version.")
@@ -26,9 +27,9 @@
                 (agent-emx--parse (buffer-string)))))))
 
 (defun agent-emx-remote-client-id ()
-  "Identify this checkout and machine independently of its code version."
-  (substring (secure-hash 'sha1 (concat (file-truename agent-emx--checkout)
-					"\0" (system-name))) 0 16))
+  "Keep the original editor identity when EMX moves into the package directory."
+  (let ((root (file-truename (file-name-as-directory user-emacs-directory))))
+    (substring (secure-hash 'sha1 (concat root "\0" (system-name))) 0 16)))
 
 (defun agent-emx-remote--node-p (version)
   "Whether VERSION has the runtime APIs in Node 18.17 / 20.3 and later."
@@ -246,8 +247,11 @@ all its project views, since one host daemon has one editor attachment."
       (unless (or (agent-emx--connection-starting connection)
                   (process-live-p (agent-emx--connection-starter connection))
                   (process-live-p (agent-emx--connection-process connection)))
-        (setf (agent-emx--connection-starting connection) t)
-        (agent-emx-remote--ensure connection)))
+        (if agent-emx-remote--automatic
+            (progn
+              (setf (agent-emx--connection-starting connection) t)
+              (agent-emx-remote--ensure connection))
+          (agent-emx--prepare connection #'agent-emx-remote--ensure))))
     (unless (timerp agent-emx-remote--timer)
       (setq agent-emx-remote--timer (run-at-time 10 10 #'agent-emx-remote--reconnect)))
     connection))

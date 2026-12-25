@@ -13,8 +13,8 @@
 (require 'agent-usage)
 (require 'agent-ui)
 (require 'agent-emx-config)
+(require 'emx-build)
 
-(declare-function my/var "init-base")
 (declare-function agent-emx-remote-connection "agent-emx-remote")
 (declare-function agent-emx-remote-push-config "agent-emx-remote")
 (declare-function agent-emx-remote-usage "agent-emx-remote")
@@ -27,19 +27,16 @@
   "Sessions owned by the emx daemon."
   :group 'agent-session)
 
+(declare-function agent-emx-reload--disconnected "agent-emx-reload")
+(defvar agent-emx-remote--automatic nil)
 (defvar agent-emx--adopting nil
   "Dynamic (CONNECTION . SUMMARY) while opening a daemon view.")
 (declare-function agent-collab--link-tool "agent-collab")
 
 (defcustom agent-emx-var-directory
-  (if (fboundp 'my/var) (my/var "")
-    (expand-file-name "var/" user-emacs-directory))
+  (expand-file-name "var/" user-emacs-directory)
   "Directory holding the local daemon's runtime state."
   :type 'directory)
-
-(defconst agent-emx--checkout
-  (expand-file-name "../../" (file-name-directory (or load-file-name buffer-file-name)))
-  "Checkout containing this backend and bin/emx.")
 
 (defcustom agent-emx-notice-formats
   '(("effort-after-turn" . "推理强度将在当前回合结束后生效")
@@ -818,6 +815,18 @@ command asynchronously so starting a daemon never waits in the editor."
          (kill-buffer buffer)
          (agent-emx--lost connection (list :message (error-message-string err))))))))
 
+(defun agent-emx--prepare (connection start)
+  "Prepare a runtime for CONNECTION, then call START once for all waiters."
+  (setf (agent-emx--connection-starting connection) t)
+  (emx-ensure-runtime
+   (lambda () (funcall start connection))
+   (lambda (reason)
+     ;; An installation refusal is not a transient socket failure.  Never
+     ;; re-prompt from the quota service's background retry timer.
+     (when (eq (agent-emx--connection-role connection) 'usage)
+       (setq agent-usage--monitoring nil))
+     (agent-emx--lost connection (list :message reason)))))
+
 (defun agent-emx--local-connection (callback error-callback &optional role)
   "Obtain the local daemon connection without waiting interactively.
 Call CALLBACK after hello or ERROR-CALLBACK on failure.
@@ -834,9 +843,10 @@ ROLE usage obtains a separate non-exclusive connection."
       (setf (agent-emx--connection-waiters connection)
             (append (agent-emx--connection-waiters connection)
                     (list (cons callback error-callback))))
-      (unless (or (process-live-p (agent-emx--connection-process connection))
+      (unless (or (agent-emx--connection-starting connection)
+                  (process-live-p (agent-emx--connection-process connection))
                   (process-live-p (agent-emx--connection-starter connection)))
-        (agent-emx--ensure connection)))
+        (agent-emx--prepare connection #'agent-emx--ensure)))
     connection))
 
 (defun agent-emx--connection (session callback error-callback)
@@ -1662,9 +1672,6 @@ Running turns, asks and ephemeral children must finish before restart."
            (lambda (error) (message "emx daemon 休眠失败：%s" (plist-get error :message))))))
       (lambda (error) (message "emx daemon 读取会话失败：%s" (plist-get error :message)))))
    (lambda (error) (message "emx daemon 连接失败：%s" (plist-get error :message)))))
-
-(require 'agent-emx-remote)
-(require 'agent-emx-reload)
 
 (provide 'agent-emx)
 ;;; agent-emx.el ends here

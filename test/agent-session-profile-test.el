@@ -216,15 +216,15 @@ orchestrator as default."
 
 (ert-deftest agent-session-profile-test-no-any-model-local-leader ()
   "Check Evil keys in a fresh process without enabling Evil in the UI tests."
+  (skip-unless (locate-library "evil"))
   (with-temp-buffer
     (let* ((default-directory emx-test--checkout)
            (status
             (call-process
              (expand-file-name invocation-name invocation-directory) nil t nil
-             "--batch" "-Q" (concat "--init-directory=" emx-test--checkout)
-             "--eval" (prin1-to-string
-                       `(setq package-user-dir ,package-user-dir my/use-evil t))
-             "-l" "test/test-helper.el" "-l" "init.el"
+             "--batch" "-Q" "-L" "lisp/agent"
+             "--eval" (prin1-to-string `(setq load-path ',load-path))
+             "-l" "emx" "-l" "evil" "-l" "emx-evil"
              "--eval"
              (prin1-to-string
               '(progn

@@ -47,7 +47,7 @@ out of Emacs.
   rules, limits and polling intervals are emx configuration. Lisp holds no
   policy fallbacks; it keeps display preferences.
 - **TypeScript compiled to `emx/dist`.** A pinned local compiler
-  (`npm install --prefix emx`) emits ESM JavaScript for ES2022 into a
+  (`node bin/emx build --install`) emits ESM JavaScript for ES2022 into a
   generated, git-ignored `emx/dist/`. `bin/emx` builds on demand from a
   source checkout and imports only compiled `.js`; a host install has no
   sources and imports the installed tree. `bin/emx` and the dsh plugin stay
@@ -139,8 +139,8 @@ The daemon's version is a hash of its runtime files: `emx/dist/**/*.js`,
 `*.json`, `bin/emx`, the dsh `.mjs`/`.yml` files, and the Pi bridge `.js`
 file. A daemon reports it on `hello` and `ping`, and `--ensure` compares it with its own.
 
-`reload` (the MCP tool, `bin/emx reload`, or `M-x my/reload-config`)
-updates connected daemons as well as Lisp. It builds changed TypeScript sources
+`M-x emx-reload` updates connected daemons, not the user’s Lisp configuration.
+It builds changed TypeScript sources
 before reading the manifest, then compares each connected local/host daemon's
 running version. A host's new content-addressed runtime is installed on this
 explicit user/agent action, before requesting its restart. Timers never install
@@ -164,7 +164,7 @@ idle top-level CLI alone is not a blocker. The daemon rechecks quiescence before
 committing shutdown, so a new turn arriving in the meantime also delays it.
 Children have no resumable transcript and must close before replacement.
 
-The reload result keeps its `files` array and adds `emx`, one entry per connected
+`agent-emx-reload-daemons` returns one report per connected
 daemon: `{place, status, version?, waiting?, error?}`. Status is `restarted`,
 `restart_scheduled`, `up_to_date`, or `failed`; `waiting` contains English
 `{session?, reason}` blockers. Build/install errors are returned as failures
@@ -900,7 +900,7 @@ backend kinds fail validation. Protocol checks use the backend kind; session,
 resume and usage identities remain the agent name. `EMX_CODEX_EXECUTABLE` and
 `EMX_CODEX_CONFIG` apply only to the literal `codex` identity.
 
-`my/agents` in `init.el` chooses which agent registration modules Emacs
+`emx-agents` chooses which agent registration modules Emacs
 loads; on `hello` the daemon receives that enabled list and uses it for
 collaboration profiles and usage, and Emacs requests history only for
 enabled agents. The configuration holds settings for every configured

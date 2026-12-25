@@ -1,14 +1,6 @@
-# Runtime state
+# Local daemon state and compiled Lisp
 /var/
-/elpa/
-/eln-cache/
-/tree-sitter/
-/custom.el
-/auto-save-list/
-/transient/
-/url/
 *.elc
-/projects.eld
 
 # emx daemon development dependencies
 /emx/node_modules/

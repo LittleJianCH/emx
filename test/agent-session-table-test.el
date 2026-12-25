@@ -9,6 +9,7 @@
 
 (ert-deftest agent-session-table-test-chinese-bold ()
   "Chinese cells and hidden bold delimiters keep every border aligned."
+  (skip-unless (require 'markdown-mode nil t))
   (let* ((text (agent-session--markdown
                 "| 指标 | ROG | Go |\n|---|---:|---:|\n| 首次构建 | 443.59 秒 | 53.32 秒 |\n| 减少 | **5.3%** | **10.6%** |\n"))
          (lines (split-string text "\n" t))
@@ -29,6 +30,7 @@
 
 (ert-deftest agent-session-table-test-inline-pipe ()
   "An inline code pipe does not add a table column."
+  (skip-unless (require 'markdown-mode nil t))
   (let ((text (agent-session--markdown
                "| Name | Value |\n|---|---|\n| code | `a|b` |\n")))
     (should (string-prefix-p "┌" text))
@@ -37,6 +39,7 @@
 
 (ert-deftest agent-session-table-test-multiple ()
   "Separate tables render without consuming the prose between them."
+  (skip-unless (require 'markdown-mode nil t))
   (let ((text (agent-session--markdown
                "| a | b |\n|---|---|\n| 1 | 2 |\n\nmiddle\n\n| x | y |\n|---|---|\n| 3 | 4 |")))
     (should (= 2 (cl-count ?┌ text)))
@@ -66,6 +69,7 @@
 
 (ert-deftest agent-session-table-test-long-chinese ()
   "Long prose, code and unbreakable tokens fit without losing text or faces."
+  (skip-unless (require 'markdown-mode nil t))
   (let* ((descriptions (agent-session-table-test--descriptions))
          (text (cl-letf (((symbol-function 'agent-session-table--width)
                           (lambda () 60)))
@@ -130,6 +134,7 @@
 
 (ert-deftest agent-session-table-test-wrapped-links ()
   "Split link labels keep clickable targets, including remote file roots."
+  (skip-unless (require 'markdown-mode nil t))
   (cl-letf (((symbol-function 'agent-session-table--width) (lambda () 18)))
     (let* ((label "完整报告与代码位置完整报告与代码位置")
            (rendered (agent-session--markdown
@@ -168,6 +173,7 @@
 
 (ert-deftest agent-session-table-test-code-buttons-after-table ()
   "Wrapping tables does not shift fenced-code run buttons into their cells."
+  (skip-unless (require 'markdown-mode nil t))
   (with-temp-buffer
     (let* ((session (agent-session--make
                      :agent 'codex :root "/tmp/" :buffer (current-buffer)
@@ -194,6 +200,7 @@
 
 (ert-deftest agent-session-table-test-resize-streaming-cleanup ()
   "Real windows reflow cached tables without stale text, input or overlays."
+  (skip-unless (require 'markdown-mode nil t))
   (save-window-excursion
     (with-temp-buffer
       (let* ((session (agent-session--make

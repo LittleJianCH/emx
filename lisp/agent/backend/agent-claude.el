@@ -2,7 +2,7 @@
 
 ;;; Commentary:
 ;; Execution and policy live in emx/backends/claude.ts and emx/config.json.
-;; This module is loaded only when claude is enabled in `my/agents'.
+;; This module is loaded only when claude is enabled in `emx-agents'.
 
 ;;; Code:
 (require 'agent-emx)

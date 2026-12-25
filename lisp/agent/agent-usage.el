@@ -11,7 +11,6 @@
 (require 'subr-x)
 (require 'agent-session)
 
-(declare-function my/var "init-base")
 (declare-function agent-emx--local-connection "agent-emx")
 (declare-function agent-emx--request "agent-emx")
 (declare-function agent-emx--write "agent-emx")
@@ -27,7 +26,7 @@
 
 (defun agent-usage--var (name)
   "Path of NAME under the runtime directory var/."
-  (if (fboundp 'my/var) (my/var name) (locate-user-emacs-file (concat "var/" name))))
+  (locate-user-emacs-file (concat "var/" name)))
 
 (defcustom agent-usage-file (agent-usage--var "agent-usage.jsonl")
   "File of the usage records, one JSON object per line, kept by emx."

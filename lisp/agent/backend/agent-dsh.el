@@ -2,7 +2,7 @@
 
 ;;; Commentary:
 ;; Execution and policy live in emx/backends/dsh.ts and emx/config.json.
-;; This module is loaded only when dsh is enabled in `my/agents'.
+;; This module is loaded only when dsh is enabled in `emx-agents'.
 
 ;;; Code:
 (require 'agent-emx)

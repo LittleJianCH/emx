@@ -189,7 +189,7 @@
 
 (ert-deftest agent-profiles-test-navigation-and-refresh ()
   (agent-profiles-test--with-page
-   (should (eq (key-binding (kbd "C-c a p")) #'agent-profiles))
+   (should (eq (lookup-key agent-session-command-map "p") #'agent-profiles))
    (should (equal (agent-profiles--selection) '(candidate "coder" 0)))
    (dolist (keys '("n" "p" "C-n" "C-p"))
      (agent-profiles-test--keys keys)
@@ -459,7 +459,8 @@
                       "claude"))))))
 
 (ert-deftest agent-profiles-test-evil-bindings-override-operators ()
-  (skip-unless (featurep 'evil))
+  (skip-unless (require 'evil nil t))
+  (require 'emx-evil)
   (agent-profiles-test--with-page
    (evil-local-mode 1)
    (evil-normal-state)

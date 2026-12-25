@@ -4,7 +4,7 @@
 
 ;; Draws pages in the batch frame's window.
 ;; Run with the other tests (see AGENTS.md), or alone:
-;;   emacs --batch --init-directory=. -l init.el -l test/agent-canvas-test.el \
+;;   emacs -Q --batch -L lisp/agent -l emx -l test/agent-canvas-test.el \
 ;;         -f ert-run-tests-batch-and-exit
 
 ;;; Code:

@@ -1,11 +1,12 @@
 ;;; agent-emx-reload.el --- Update connected daemon runtimes -*- lexical-binding: t; -*-
 
 ;;; Commentary:
-;; Loaded after the client and host transport.  All reload entry points use
-;; my/reload-config; only an explicit reload builds or installs runtime code.
+;; Loaded after the client and host transport.  Call `agent-emx-reload-daemons'
+;; explicitly to build and install runtime code.
 
 ;;; Code:
-(require 'init-reload)
+(require 'agent-emx)
+(require 'agent-emx-remote)
 
 (defun agent-emx-reload--call (connection method params)
   "Call METHOD with PARAMS on CONNECTION while servicing editor events."
@@ -118,8 +119,6 @@ Return daemon plists with string statuses and English failure/blocker text."
                         (list :status "failed" :error (error-message-string err))))))
          reports)))
     (nreverse reports)))
-
-(setq my/reload-emx-function #'agent-emx-reload-daemons)
 
 (provide 'agent-emx-reload)
 ;;; agent-emx-reload.el ends here

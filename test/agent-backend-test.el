@@ -19,7 +19,7 @@
   (file-name-directory
    (directory-file-name
     (file-name-directory (or load-file-name buffer-file-name))))
-  "Configuration root used by the startup checks.")
+  "EMX root used by the startup checks.")
 
 (ert-deftest agent-backend-test-enabled-modules ()
   "Only enabled backends are loaded and registered at startup."
@@ -27,18 +27,21 @@
     (with-temp-buffer
       (let* ((default-directory agent-backend-test--root)
              (setup (prin1-to-string
-                     `(setq package-user-dir ,package-user-dir
-                            my/use-evil nil my/languages nil
-                            my/agents ',enabled)))
+                     `(setq emx-agents ',enabled)))
              (check
               (prin1-to-string
                `(progn
                   (require 'cl-lib)
+                  (cl-assert (not (featurep 'init-reload)))
+                  (cl-assert (not (featurep 'init-update)))
+                  (cl-assert (equal (agent-session--markdown "**plain**") "**plain**"))
+                  (emx-mode 1)
+                  (cl-assert (eq (key-binding (kbd "C-c a p")) #'agent-profiles))
                   (cl-assert
                    (equal (sort (mapcar #'car agent-session-agents) #'string<)
-                          (sort (copy-sequence my/agents) #'string<)))
+                          (sort (copy-sequence ',enabled) #'string<)))
                   (dolist (agent '(claude codex dsh pi agy))
-                    (let ((enabled (memq agent my/agents)))
+                    (let ((enabled (memq agent emx-agents)))
                       (cl-assert
                        (eq (not (null enabled))
                            (featurep (intern (format "agent-%s" agent)))))
@@ -46,7 +49,7 @@
                         (cl-assert
                          (commandp
                           (intern (format "agent-session-%s" agent)))))))
-                  (dolist (agent my/agents)
+                  (dolist (agent emx-agents)
                     (cl-assert (eq (agent-session--get agent :backend) 'emx))
                     (cl-assert (equal (agent-session--get agent :emx-agent)
                                       (symbol-name agent)))))))
@@ -54,8 +57,7 @@
               (call-process
                (expand-file-name invocation-name invocation-directory)
                nil t nil "--batch" "-Q"
-               (concat "--init-directory=" agent-backend-test--root)
-               "--eval" setup "-l" "init.el" "--eval" check)))
+               "-L" "lisp/agent" "--eval" setup "-l" "emx" "--eval" check)))
         (ert-info ((format "Enabled backends: %S\n%s" enabled (buffer-string)))
           (should (eql status 0)))))))
 
