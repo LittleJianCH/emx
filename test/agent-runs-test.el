@@ -201,10 +201,8 @@
   (should-not (agent-runs--mean '((:score nil :rated 3) (:score 9 :rated 0))))
   (should (equal (agent-runs--percent 0 0) "—"))
   (should (equal (agent-runs--tokens nil) "0 / 0"))
-  (let* ((specs (my/nano-face-specs '(:strong "strong" :popout "popout")))
-         (heading (cdr (assq t (cadr (assq 'agent-runs-heading specs))))))
-    (should (equal (plist-get heading :foreground) "strong"))
-    (should-not (assq 'agent-runs-rework specs))))
+  (should (facep 'agent-runs-heading))
+  (should-not (facep 'agent-runs-rework)))
 
 (ert-deftest agent-runs-test-entry-reuses-page-state ()
   (agent-runs-test--with-page
@@ -224,6 +222,7 @@
           (execute-kbd-macro (kbd (car entry))))
         (should called)))
     (when (featurep 'evil)
+      (require 'emx-evil)
       (evil-local-mode 1)
       (evil-normal-state)
       (unwind-protect

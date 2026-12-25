@@ -9,7 +9,7 @@
                            (file-name-directory (or load-file-name buffer-file-name))))
 (require 'init-update)
 (require 'init-lazy)
-(require 'agent-ui)
+(require 'init-emx-integration)
 
 (defvar init-update-test--effect nil)
 ;; This built-in variable needs a special declaration for fixture bindings.

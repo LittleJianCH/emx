@@ -9,7 +9,37 @@
 - 远程项目 (=/rpc:= 路径) 里，agent CLI 跑在远程主机上，界面仍在本地 Emacs。
 - 支持语言：Rust、Go、Emacs Lisp、Nix、Agda。
 
-* 安装
+* 只安装 EMX（不加载本仓库的个人配置）
+
+需要 Emacs 31.1+、Git、Node.js（建议当前 LTS）和 npm。安装并登录要用的
+Agent CLI 即可，不需要全局 TypeScript。使用 Emacs 内置的 package-vc：
+
+#+begin_src emacs-lisp
+(use-package emx
+  :vc (:url "https://github.com/LittleJianCH/emacs.d.git"
+       :lisp-dir "lisp/agent" :rev :newest)
+  :demand t
+  :config
+  (emx-mode 1))
+#+end_src
+
+~emx-mode~ 只绑定 ~C-c a~ 前缀，不启动后台服务。用 ~C-c a n~ 新建会话，
+~C-c a s~ 查看会话。要自行绑定按键，改用 ~emx-command-map~ 。如需限制后端，
+在加载前设置 ~emx-agents~ 。Evil 用户可选加载 ~(require 'emx-evil)~ ，
+Markdown 高亮可选安装 ~markdown-mode~ ，远程项目另需 ~tramp-rpc~ 。
+独立插件不加载个人配置的更新、重载工具，也不自动启动 Emacs server。
+
+首次连接时，默认在安装构建依赖前询问。确认后在后台运行 ~npm ci~ 并编译，
+完成后继续原操作。~emx-auto-build~ 设为 ~t~ 可自动安装，设为 ~nil~ 只手动构建。
+运行时和构建依赖放在包内，Emacs 会话数据默认放在用户 Emacs 目录的 =var/= 下。
+
+- ~M-x emx-doctor~ ：检查本机 Node.js、npm 和构建状态。
+- ~M-x emx-build~ / ~M-x emx-rebuild~ ：按需构建 / 强制重新编译。
+  日志在 =*emx-build*= ，可用 ~C-c C-k~ 中断。
+- ~M-x package-vc-upgrade~ 更新源码。~M-x emx-reload~ 更新已连接的运行时，
+  不会强制打断正在执行的任务；涉及 Elisp 结构变更时重启 Emacs。
+
+* 安装完整个人配置
 
 ** 1. 依赖
 
@@ -82,6 +112,8 @@ lisp/core/           基础层
   init-dev.el          project、magit、eglot、tree-sitter
   init-env.el          项目环境：direnv / nix-shell，异步且按 buffer 隔离
   init-remote.el       远程编辑（tramp-rpc）
+  init-agent.el        个人快捷键、用量提示、server
+  init-emx-integration.el  个人配置更新、重载工具
 lisp/lang/           语言模块：lang-{elisp,rust,go,nix,agda}.el
 lisp/agent/          agent 公共设施
   backend/            各 agent 后端，通过 my/agents 启用
@@ -95,7 +127,9 @@ lisp/agent/          agent 公共设施
   agent-canvas.el      原生页面渲染（render / patch）
   agent-review.el      分支的原子审查
   agent-collab.el      会话之间互相协作（@handle）
-  init-agent.el        装配：加载后端、按键、server
+  emx.el               独立插件入口和后端注册
+  emx-build.el         运行时检查、安装和构建
+  emx-evil.el          可选的局部 Evil 键位
 lisp/app/            独立应用：init-telega.el
 bin/emx              agent 调用 Emacs 的桥：命令行 + MCP server
 skills/              交给 Emacs 启动的 agent 的 skill

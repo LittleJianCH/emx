@@ -7,8 +7,8 @@
 ;; test/fixtures/usage/, the usage page.  The sums and forecasts themselves
 ;; are tested in test/emx/usage.test.ts.
 ;; Run:
-;;   emacs --batch --init-directory=. --eval '(setq my/use-evil nil)'
-;;     -l init.el -l test/agent-usage-test.el -f ert-run-tests-batch-and-exit
+;;   emacs -Q --batch -L lisp/agent -l emx \
+;;     -l test/agent-usage-test.el -f ert-run-tests-batch-and-exit
 
 ;;; Code:
 

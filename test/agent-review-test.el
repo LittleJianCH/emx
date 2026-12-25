@@ -489,6 +489,7 @@ Wrapped diff lines were hard to read and broke the line-number column."
   "With evil, a annotates the lines of a visual selection."
   (skip-unless (locate-library "evil"))
   (require 'evil)
+  (require 'emx-evil)
   (agent-review-test--with-repo repo
     (let ((review (agent-review-build (agent-review-snapshot repo "main" "feature")
                                       "概览" (agent-review-test--plan))))

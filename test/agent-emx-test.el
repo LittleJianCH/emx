@@ -11,15 +11,13 @@
                            (file-name-directory (or load-file-name buffer-file-name))))
 (require 'ert)
 (require 'agent-emx)
+(require 'agent-emx-reload)
 
 (ert-deftest agent-emx-default-var-directory-uses-configured-path ()
-  "The standard value consults the runtime directory function."
-  (cl-letf (((symbol-function 'my/var)
-             (lambda (name)
-               (should (equal name ""))
-               "/tmp/emx-custom-var/")))
+  "The default uses the user's Emacs directory, not the package checkout."
+  (let ((user-emacs-directory (expand-file-name "emx-custom/" temporary-file-directory)))
     (should (equal (eval (car (get 'agent-emx-var-directory 'standard-value)) t)
-                   "/tmp/emx-custom-var/"))))
+                   (expand-file-name "var/" user-emacs-directory)))))
 
 (defun agent-emx-test--var-directory (prefix)
   "Make an isolated daemon directory without naming or quota model calls."
@@ -1086,16 +1084,13 @@ Only an idle completion, marked autonomous, starts a turn."
                 (agent-session-send session "ask allow")
                 (agent-emx-test--wait (lambda () (agent-session--pending-asks session))))
               (let ((agent-emx--checkout (file-name-as-directory copy))
-                    (my/reload-directory (expand-file-name "lisp/" copy))
-                    (user-init-file nil) (early-init-file nil)
                     (old-process (agent-emx--connection-process connection))
                     (message-function (symbol-function 'message)))
                 (cl-letf (((symbol-function 'message)
                            (lambda (format-string &rest args)
                              (push (apply #'format-message format-string args) messages)
-                             (apply message-function format-string args)))
-                          ((symbol-function 'my/reload--loaded) (lambda () nil)))
-                  (let ((entry (aref (plist-get (agent-ui--method-reload nil) :emx) 0)))
+                             (apply message-function format-string args))))
+                  (let ((entry (car (agent-emx-reload-daemons))))
                     (should (equal (plist-get entry :status)
                                    (if scheduled "restart_scheduled" "restarted"))))
                   (when scheduled

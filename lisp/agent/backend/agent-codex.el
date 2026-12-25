@@ -2,7 +2,7 @@
 
 ;;; Commentary:
 ;; Execution and policy live in emx/backends/codex.ts and emx/config.json.
-;; This module is loaded only when codex is enabled in `my/agents'.
+;; This module is loaded only when codex is enabled in `emx-agents'.
 
 ;;; Code:
 (require 'agent-emx)

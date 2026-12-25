@@ -40,8 +40,10 @@
 (require 'agent-session)
 (require 'agent-ui)
 (require 'agent-canvas)
+(require 'emx-build)
 
-(declare-function my/var "init-base")
+(defvar agent-review--shown)
+(defvar treesit-auto-install-grammar)
 (declare-function eglot-managed-p "eglot")
 (declare-function eglot-server-capable "eglot")
 (declare-function eglot-current-server "eglot")
@@ -55,7 +57,7 @@
   :prefix "agent-review-")
 
 (defcustom agent-review-directory
-  (if (fboundp 'my/var) (my/var "reviews/") (locate-user-emacs-file "var/reviews/"))
+  (locate-user-emacs-file "var/reviews/")
   "Directory holding review snapshots, reviews and annotations."
   :type 'directory)
 
@@ -901,7 +903,8 @@ A review opened for the first time shows only its first item unfolded."
 
 ;; The workflow for agents is a skill, which replaces the atomic-review
 ;; skill that makes web page reviews.
-(agent-session-add-skill "emacs-atomic-review" (locate-user-emacs-file "skills/emacs-atomic-review/")
+(agent-session-add-skill "emacs-atomic-review"
+                         (expand-file-name "skills/emacs-atomic-review/" agent-emx--checkout)
                          "atomic-review")
 
 ;;; Review buffer

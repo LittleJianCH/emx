@@ -5,7 +5,7 @@
 ;; Tests the session UI with a fake backend (echoes immediately) instead of a real agent.
 ;; Layout modeled on telega: conversation | footer (separator, aux line, prompt) | input.
 ;; Run:
-;;   emacs --batch -L lisp/agent -L lisp/agent/backend
+;;   emacs -Q --batch -L lisp/agent -l emx \
 ;;     -l test/agent-session-test.el -f ert-run-tests-batch-and-exit
 
 ;;; Code:
@@ -40,25 +40,6 @@
                                         " with title (item 2 of argv)")
                            "-e" "end run"
                            "--" message title))))))
-
-(ert-deftest agent-ui-publishes-only-after-configuration-loads ()
-  "Loading unrelated libraries leaves the tools change hook alone."
-  (let* ((root (make-temp-file "agent-ui-load-" t))
-         (my/reload-directory (expand-file-name "config/" root))
-         (outside (expand-file-name "library.el" root))
-         (inside (expand-file-name "module.el" my/reload-directory))
-         (calls 0)
-         (agent-ui-tools-change-functions (list (lambda () (cl-incf calls)))))
-    (unwind-protect
-        (progn
-          (make-directory my/reload-directory)
-          (write-region ";; Unrelated library\n" nil outside nil 'silent)
-          (write-region ";; Config module\n" nil inside nil 'silent)
-          (load outside nil t t)
-          (should (= calls 0))
-          (load inside nil t t)
-          (should (= calls 1)))
-      (delete-directory root t))))
 
 (cl-defmethod agent-session-backend-start ((_ (eql test-echo)) session)
   (agent-session-set-status session 'idle))
@@ -881,6 +862,7 @@ The summary can be expanded."
 
 (ert-deftest agent-session-test-markdown-hides-markup ()
   "Finished replies hide markdown markup; opening fences show their language."
+  (skip-unless (require 'markdown-mode nil t))
   (agent-session-test--with-session
    (agent-session-text-done agent-session--current "r1"
                             "**粗体** 和 `code`\n```bash\necho hi\n```\n```\nplain\n```\n完")

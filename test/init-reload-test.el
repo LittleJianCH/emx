@@ -14,7 +14,26 @@
                            (file-name-directory (or load-file-name buffer-file-name))))
 (require 'ert)
 (require 'init-reload)
-(require 'agent-ui)
+(require 'init-emx-integration)
+
+(ert-deftest agent-ui-publishes-only-after-configuration-loads ()
+  "Loading unrelated libraries leaves the tools change hook alone."
+  (let* ((root (make-temp-file "agent-ui-load-" t))
+         (my/reload-directory (expand-file-name "config/" root))
+         (outside (expand-file-name "library.el" root))
+         (inside (expand-file-name "module.el" my/reload-directory))
+         (calls 0)
+         (agent-ui-tools-change-functions (list (lambda () (cl-incf calls)))))
+    (unwind-protect
+        (progn
+          (make-directory my/reload-directory)
+          (write-region ";; Unrelated library\n" nil outside nil 'silent)
+          (write-region ";; Config module\n" nil inside nil 'silent)
+          (load outside nil t t)
+          (should (= calls 0))
+          (load inside nil t t)
+          (should (= calls 1)))
+      (delete-directory root t))))
 
 ;; Defined by the modules the tests write.
 (defvar init-reload-test-map)

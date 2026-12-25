@@ -12,12 +12,14 @@
   "Render TEXT for ROOT and evaluate BODY in its transcript."
   (declare (indent 2))
   (let ((value (make-symbol "value")))
-    `(let ((,value (agent-session--linkify
-                   (agent-session--markdown ,text) ,root)))
-       (with-temp-buffer
-         (insert (agent-session--ro ,value))
-         (goto-char (point-min))
-         ,@body))))
+    `(progn
+       (skip-unless (require 'markdown-mode nil t))
+       (let ((,value (agent-session--linkify
+                      (agent-session--markdown ,text) ,root)))
+         (with-temp-buffer
+           (insert (agent-session--ro ,value))
+           (goto-char (point-min))
+           ,@body)))))
 
 (ert-deftest agent-session-link-test-remote-file ()
   "A report link is a real button and resolves to the originating host."

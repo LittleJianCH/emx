@@ -41,8 +41,11 @@ which keeps changing; only entries the tests would add count.")
   (should-not (seq-difference (emx-test--state-names) emx-test--state-before)))
 
 ;; Load this helper from every suite, including when running one file alone.
-;; The init files do not start services in batch mode.
+;; Standalone EMX does not start services in batch mode.  Override file
+;; locations too: with -Q the default user directory is outside the checkout.
 (setq agent-emx-var-directory emx-test--var
+      agent-review-directory (expand-file-name "reviews/" emx-test--var)
+      agent-session-image-directory (expand-file-name "agent-images/" emx-test--var)
       agent-usage-file (expand-file-name "agent-usage.jsonl" emx-test--var)
       agent-usage-quota-file (expand-file-name "agent-quota.json" emx-test--var))
 (let ((bin (expand-file-name "test/emx/fixtures/bin/" emx-test--checkout)))
@@ -62,12 +65,20 @@ which keeps changing; only entries the tests would add count.")
   (insert "{\"collab\":{\"handleCommand\":[],\"agentHandleCommands\":{}},"
           "\"usage\":{\"pollInterval\":0}}"))
 
-(defun emx-test--check-state (_name test)
+(defvar tramp-methods)
+
+(defun emx-test--check-state (name test)
   "Check the forbidden state directory after TEST, including failed tests."
   (let ((body (ert-test-body test)))
     (setf (ert-test-body test)
           (lambda ()
-            (unwind-protect (funcall body)
+            (unwind-protect
+                ;; Simulated hosts need /rpc: syntax, not a real transport.
+                (if (and (string-prefix-p "agent-" (symbol-name name))
+                         (boundp 'tramp-methods) (not (assoc "rpc" tramp-methods)))
+                    (let ((tramp-methods (cons '("rpc") tramp-methods)))
+                      (funcall body))
+                  (funcall body))
               (emx-test--assert-default-state-unchanged))))))
 (advice-add 'ert-set-test :before #'emx-test--check-state)
 (emx-test--assert-default-state-unchanged)

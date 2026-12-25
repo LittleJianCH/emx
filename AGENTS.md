@@ -38,6 +38,9 @@ lisp/core/               base layer
   init-lazy.el           on-demand modules: `my/lazy-modules' triggers (files, modes, keys, commands)
 lisp/lang/lang-NAME.el   one file per language; enabled via `my/languages' in init.el
 lisp/agent/              shared agent support (see below)
+  emx.el                standalone package-vc entry (:lisp-dir "lisp/agent")
+  emx-build.el          on-demand build orchestration (bin/emx owns the build)
+  emx-evil.el           optional buffer-local Evil integration
   agent-emx.el          required daemon client, session views and editor tools
   agent-emx-remote.el   host runtime install, -L transport, config and record relay
   agent-profiles.el     standalone subagent profile and quota threshold controls
@@ -270,7 +273,9 @@ isolated checkout without site/ or custom.el, to exclude private startup code.
   Data lives under `var/reviews/` as Lisp data.  The workflow for agents is the
   `emacs-atomic-review` skill (`skills/`), which replaces the CLIs' web page
   `atomic-review` skill in the sessions Emacs starts.
-- `init-agent.el` — wires it all up; evil bindings live in `with-eval-after-load 'evil`.
+- `emx.el` loads without any personal configuration or running daemon. Keep
+  `my/` settings, global leader bindings and config reload/update tools in
+  `lisp/core/init-agent.el` and `lisp/core/init-emx-integration.el`.
 
 Agent identities select a protocol with `agents.<name>.backend` (default: name),
 validated against the adapter registry. For example, `acme` can select `codex`
@@ -354,14 +359,16 @@ lisp/agent/backend/dsh/emacs-bridge.mjs` for the dsh plugin; `node --check
 lisp/agent/backend/pi/emacs-extension.js` for the Pi extension. The usage tests moved
 to `test/emx/usage*.test.ts`, retaining `test/fixtures/usage/`.
 
-Install the pinned local build tools with `npm install --prefix emx`. Build and
+Install the pinned local build tools with `M-x emx-build`. Build and
 check the daemon from the checkout (never use a global `tsc`):
 
 ```sh
-npm install --prefix emx
+node bin/emx build --install
 node bin/emx daemon --manifest              # build on demand and print host manifest
 emx/node_modules/.bin/tsc -p emx             # noEmit, includes test/emx
-node --test test/emx/ test/emx-mcp-test.js
+node --test test/emx/ test/emx-mcp-test.js test/emx-build-test.js
+emacs -Q --batch -L lisp/agent -l emx -l test/emx-build-test.el -f ert-run-tests-batch-and-exit
+sh test/emx-install.sh  # isolated package-vc cold build, echo and cache reuse
 ```
 
 `emx/tsconfig.build.json` emits ESM ES2022 JavaScript with rewritten `.js`

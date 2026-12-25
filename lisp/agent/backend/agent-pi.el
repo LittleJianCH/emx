@@ -2,7 +2,7 @@
 
 ;;; Commentary:
 ;; Execution and policy live in emx/backends/pi.ts and emx/config.json.
-;; This module is loaded only when pi is enabled in `my/agents'.
+;; This module is loaded only when pi is enabled in `emx-agents'.
 
 ;;; Code:
 (require 'agent-emx)
